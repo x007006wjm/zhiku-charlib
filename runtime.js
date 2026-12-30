@@ -508,7 +508,7 @@ async function rollDanbooruSample({
 // 漫画核心版纯逻辑模块：干净正文剥离、漫画台 @page/@panel/@character 协议解析与改编、
 // 冲突词清洗、分角色出图请求组装、格位坐标估算与前端叠字气泡生成（同时兼容旧版 JSON 页面数据）。
 
-const COMIC_DEFAULT_NEGATIVE = 'lowres, artistic error, worst quality, bad quality, jpeg artifacts, very displeasing, watermark, signature, logo, bad anatomy, bad hands';
+const COMIC_DEFAULT_NEGATIVE = 'lowres, artistic error, worst quality, bad quality, jpeg artifacts, very displeasing, watermark, signature, logo, bad anatomy, bad hands, mismatched pupils, @_@';
 
 const COMIC_NEG_FORBIDDEN = [
     'text', 'chinese text', 'english text', 'japanese text', 'speech bubble', 'thought bubble', 'narration', 'sound effects',
@@ -536,6 +536,7 @@ function buildComicNegative(baseNeg, { monochrome = true, overlayText = true } =
     const kept = splitComicTags(baseNeg || COMIC_DEFAULT_NEGATIVE).filter(t => !drop.has(bareComicTag(t)));
     const extra = [];
     if (monochrome) extra.push('color', 'colorful', 'full color');
+    else extra.push('film grain', 'chromatic aberration', 'halftone', 'screentone');
     if (overlayText) extra.push('text', 'speech bubble', 'thought bubble', 'sound effects', 'english text', 'chinese text', 'japanese text', 'letters');
     const seen = new Set(kept.map(bareComicTag));
     for (const tag of extra) {
@@ -634,14 +635,15 @@ function readComicSections(body) {
     return { ok: true, data };
 }
 
-/** 按每格开头的 top/bottom/middle/left/right 估算每格坐标（0–1），气泡精准落位 */
+/** 按每格开头的 top/bottom/middle/left/right 与 wide/large/narrow/small 估算每格坐标（0–1），支持不对称大小格气泡精准落位 */
 function panelBoxesFromSections(data) {
     const panels = data?.panels || [], n = panels.length;
     if (!n) return [];
-    const words = p => String(p.description || '').toLowerCase().trim().match(/^(?:top|upper|bottom|lower|middle|center|centre|left|right)\b[^,\n]*/)?.[0] || '';
+    const words = p => String(p.description || '').toLowerCase().trim().match(/^(?:top|upper|bottom|lower|middle|center|centre|left|right|wide|large|big|narrow|small|thin)\b[^,\n]*/)?.[0] || '';
     const rowOf = t => /\b(top|upper)\b/.test(t) ? 0 : /\b(bottom|lower)\b/.test(t) ? 2 : /\b(middle|center|centre)\b/.test(t) ? 1 : null;
     const colOf = t => /\bleft\b/.test(t) ? 0 : /\bright\b/.test(t) ? 2 : null;
-    const info = panels.map(p => { const t = words(p); return { row: rowOf(t), col: colOf(t) }; });
+    const weightOf = t => /\b(wide|large|big)\b/.test(t) ? 1.6 : /\b(narrow|small|thin)\b/.test(t) ? 0.9 : 1;
+    const info = panels.map(p => { const t = words(p); return { row: rowOf(t), col: colOf(t), w: weightOf(t) }; });
     let rows = [];
     if (info.every(x => x.row !== null)) {
         const keys = [...new Set(info.map(x => x.row))].sort((a, b) => a - b);
@@ -658,7 +660,13 @@ function panelBoxesFromSections(data) {
     const boxes = [];
     rows.forEach((row, r) => {
         row.sort((a, b) => (info[a].col ?? 1) - (info[b].col ?? 1) || a - b);
-        row.forEach((i, c) => { boxes[i] = { x: c / row.length, y: r / rows.length, w: 1 / row.length, h: 1 / rows.length }; });
+        const totalW = row.reduce((acc, idx) => acc + info[idx].w, 0) || row.length;
+        let xCursor = 0;
+        row.forEach(i => {
+            const w = info[i].w / totalW;
+            boxes[i] = { x: xCursor, y: r / rows.length, w, h: 1 / rows.length };
+            xCursor += w;
+        });
     });
     return boxes;
 }
@@ -754,7 +762,7 @@ function parseComicSectionPage(inner, { title = '', plan = '', id = '' } = {}) {
     };
 }
 
-/** 构造给副 AI 的漫画改编提示词（严格沿用漫画台分段协议 + 角色完整外貌表 + 前情） */
+/** 构造给副 AI 的漫画改编提示词（融合专业商业日漫不对称分格、镜头交流、情绪渐变背景与 NAI V4.5/V5 双驱动写法） */
 function buildComicAdaptRequest(story, { pages = 'auto', panels = '3-4', cast = '', before = '', monochrome = true, extra = '' } = {}) {
     const pageNum = Number(pages);
     const pageRule = Number.isFinite(pageNum) && pageNum > 0
@@ -762,35 +770,46 @@ function buildComicAdaptRequest(story, { pages = 'auto', panels = '3-4', cast = 
         : '若干页（按剧情长短自己定：短的 1–2 页，长的 3–5 页，每个关键转折都要有画面）';
     const panelRule = panels ? `每页 ${panels} 格` : '每页 3–4 格';
     const colorWord = monochrome ? '黑白网点日漫' : '彩色日漫';
+    const bgStyleRule = monochrome
+        ? '切新场景第一格画清环境建筑；进入对话与心理特写格时多用简洁网点、速度线或留白衬托表情。'
+        : '切新场景第一格画清环境建筑；进入密集对话与情绪特写格时主动简化背景，采用符合当下心境的单色或双色柔和渐变背景（如暖橙心动、浅灰紧张、深蓝暗室），让画面焦点完全落在人物神态与视线交流上。';
 
-    const system = '你是资深日漫分镜导演，负责把小说 / 角色扮演正文严格忠实地改编成日式漫画页，给 NovelAI V4.5/V5 出图用。\n'
+    const system = '你是资深商业日漫分镜导演，负责把小说 / 角色扮演正文严格忠实地改编成电影感日式漫画页，给 NovelAI V4.5/V5 出图用。\n'
         + '硬性要求：\n'
-        + '1. 必须严格按照 <story> 里实际发生的人物、地点、动作、情绪和关键台词来画，绝对不要编造原文里没有的角色、无关场景或跑题剧情。\n'
-        + '2. 每一页先写一组 <comic_plan>（这一页讲什么、几格、每格画面和对白），紧跟着写一组 <image>…</image>。只输出这些块，不要输出任何额外解释。\n'
+        + '1. 严守剧情忠实度：必须严格按 <story> 里实际发生的人物、地点、动作、情绪和关键台词来画，绝不编造无关角色、无关场景或跑题情节。\n'
+        + '2. 输出格式：每一页先写一组 <comic_plan>（本页剧情、不对称分格设计、每格镜头与对白），紧跟一组 <image>…</image>。只输出这些块，不要任何额外解释。\n'
         + '3. <image> 必须使用漫画台分段文本协议：\n'
-        + '   - 第一行写 @page，下面写整页概览：分级（rating:general 或 rating:sensitive）、实际出场总人数词（如 1girl, 1boy 或 2girls）、comic page、画格数量与布局（如 3 panels, vertical layout 或 4 panels, 2x2 grid）、留白、整体环境光影色调。\n'
-        + '   - 每一格写 @panel P1、@panel P2…，首行必须以英文位置词开头（如 top half / top left / top right / middle / bottom left / bottom right / bottom half），紧接着写这格的镜头景别、具体场景物品与画面动态。\n'
-        + '   - 格内每个看得见的人物紧跟在对应 @panel 下写 @character C1、@character C2…：首词用不带数字的 girl / boy / other，必须照抄 <characters> 里给出的完整英文外貌与衣着标签（或保留 $角色名$），再补充这一格的动作、手势、视线与表情；可选 @negative 写该人物要避开的词。\n'
-        + '   - 对白、心声、拟声、旁白写在对应段落末尾单独一行「Text: 」后面，用正文语言，每格最多 2 句精炼台词（说话用「…」，心里话用（…），拟声如「咚！」，旁白不加引号）。\n'
-        + '4. 所有画面标签用英文 NovelAI / Danbooru 标签，逗号分隔；不要写画师名（artist:）和质量词（masterpiece 等），画风会另外叠加。\n\n'
+        + '   - @page：写整页概览，包含分级（rating:general 或 rating:sensitive）、实际出场总人数词（如 1girl, 1boy）、comic page, asymmetric panels, varied panel sizes, white gutters, black panel borders、画格数量与具体不对称布局、整体色调光影。\n'
+        + '   - @panel P1、P2…：首行必须以英文位置与大小词开头，主动使用不对称大小格制造阅读节奏（禁止每页都呆板平均竖排三横格！可交替使用：上宽建立格 + 中排左宽右窄反打格 + 下宽转折格；或上排左窄细节格 + 右宽互动格 + 下排超大情绪特写格 + 右窄侧脸过渡格）。位置词示例：top wide panel / top left narrow panel / top right wide panel / middle left wide panel / middle right narrow panel / bottom wide panel / bottom left large panel / bottom right narrow panel。\n'
+        + '   - 镜头与背景节奏：每一页内必须拉开景别变化（全景/中景/过肩镜头/微表情特写/手部或物品细节特写，如握门把手、拉衣摆、绞手指、物件悬念）；' + bgStyleRule + '\n'
+        + '   - @character C1、C2…：写在对应 @panel 下，首词用不带数字的 girl / boy / other，严格照抄 <characters> 里的完整英文外貌与衣着标签（或保留 $角色名$），随后写精细微表情与动作标签；除非剧情明确要求直视读者，否则对话与互动格务必加上 -1::looking at viewer:: 并写清真实视线方向（如 looking at another / profile / sidelong glance / looking down / from behind）避免僵硬盯镜头；最后用一句简短英文自然语言句点明该格的具体动作和双人交互关系（NAI V4.5/V5 对「Tag + 短英文动作句」理解最准）。可选 @negative 写该人物要避开的词。\n'
+        + '   - Text: 对白、心声、拟声、旁白写在对应段落末尾单独一行「Text: 」后面，用正文语言，每格最多 2 句精炼台词（说话用「…」，心里话用（…），拟声如「咚！」，旁白不加引号）。\n'
+        + '4. 标签全部用英文 NovelAI / Danbooru 标签，逗号分隔；不要写画师名（artist:）和质量词（masterpiece 等），画风会另外叠加。\n\n'
         + '格式示例：\n'
-        + '<comic_plan>第 1 页：两格。P1 上半格远景交代雨夜咖啡馆窗边；P2 下半格近景少女捧热茶望向窗外轻声说话。</comic_plan>\n'
+        + '<comic_plan>第 1 页：三格不对称布局。P1 左上窄格特写她拉住他衣袖的手；P2 右上宽格两人在夕阳走廊停步侧脸对视；P3 下半大格柔橙渐变背景特写她泛红的脸颊与犹豫眼神。</comic_plan>\n'
         + '<image>\n'
         + '@page\n'
-        + 'rating:general, 1girl, comic page, 2 panels, vertical layout, rainy night, warm indoor lighting\n'
+        + 'rating:general, 1girl, 1boy, comic page, 3 panels, asymmetric panels, varied panel sizes, white gutters, black panel borders, top row split left narrow and right wide, bottom large panel, warm sunset lighting\n'
         + '@panel P1\n'
-        + 'top half, wide shot, cozy cafe interior, rain streaks on window, warm pendant lights\n'
+        + 'top left narrow panel, extreme close-up, hand tugging grey blazer sleeve, school corridor background, warm sunlight\n'
         + '@panel P2\n'
-        + 'bottom half, upper body, close-up, sitting by window, steam rising from teacup\n'
+        + 'top right wide panel, medium shot, from side, two students standing in sunset corridor, long shadows, soft depth of field\n'
         + '@character C1\n'
-        + 'girl, long pink hair, golden eyes, cream cardigan, holding teacup, looking outside, gentle smile\n'
-        + 'Text: 「雨好像越下越大了呢。」\n'
+        + 'girl, long blonde hair, blue eyes, school uniform, -1::looking at viewer::, looking at another, reaching out, hesitant expression. She reaches forward and gently catches the cuff of his jacket to stop him.\n'
+        + 'Text: 「等一下……！」\n'
+        + '@character C2\n'
+        + 'boy, short dark hair, grey blazer, -1::looking at viewer::, looking back, slightly surprised, profile. He stops mid-step and turns his head back toward her.\n'
+        + '@panel P3\n'
+        + 'bottom wide panel, upper body, close-up, simple warm orange gradient background, soft bokeh, emotional focus\n'
+        + '@character C1\n'
+        + 'girl, long blonde hair, blue eyes, school uniform, blush, parted lips, sidelong glance, shy smile, -1::looking at viewer::. She looks up slightly with flushed cheeks and softly invites him after class.\n'
+        + 'Text: 「放学后……能顺路来一下我房间吗？」\n'
         + '</image>';
 
     const user = (cast ? `<characters>\n${cast}\n</characters>\n\n` : '')
         + (before ? `<previous readonly="true">\n${before}\n</previous>\n\n` : '')
         + `<story>\n${story}\n</story>\n\n`
-        + `请把 <story> 改编成${pageRule}的${colorWord}，${panelRule}。只画 <story> 里实际发生的情节，人物外貌严格遵循 <characters> 设定。`
+        + `请把 <story> 改编成${pageRule}的${colorWord}，${panelRule}。只画 <story> 里实际发生的情节，用大小错落的不对称分格与丰富景别讲好这段戏，人物外貌严格遵循 <characters> 设定。`
         + (String(extra || '').trim() ? `\n额外要求：${String(extra).trim()}` : '');
 
     return { system, user };
@@ -1762,7 +1781,7 @@ function deleteUcpPreset(presets, id) {
     return normalizeUcpPresets(presets).filter(p => p.id !== target);
 }
 
-// 智库 · 原生扩展版 v1.0.10（二改自从前佬的智绘姬）
+// 智库 · 原生扩展版 v1.0.11（二改自从前佬的智绘姬）
 // 不需要智绘姬，填 NovelAI key 就能用。
 // NovelAI 请求格式参考了智绘姬（作者：从前跟你一样，https://github.com/damoshen123/st-chatu8，AFPL v9）。
 const P = (() => { try { if (window.parent && window.parent !== window && window.parent.document) return window.parent; } catch (e) { /* 跨域 */ } return window; })();
@@ -1780,7 +1799,7 @@ const __shim = {
     get extension_settings() { return __ctx().extensionSettings; },
 };
 
-globalThis.__PC_VERSION = '1.0.10';
+globalThis.__PC_VERSION = '1.0.11';
 
 // ───── model.js ─────
 const __mod_model = (() => {

@@ -114,11 +114,23 @@ const spreadReq = buildComicGenRequest(spreadPg, { width: 832, height: 1216 });
 assert.equal(spreadReq.width, 1216);
 assert.equal(spreadReq.height, 832);
 
-// 7) 改编请求包含角色资料与前情
-const adaptReq = buildComicAdaptRequest(story, { cast: '- 蜜尔：blonde hair, cat ears', before: '上一楼：刚进咖啡馆', pages: '2', panels: '3-4', monochrome: true });
+// 7) 改编请求包含角色资料、前情与不对称分格/双驱动指引；彩漫负面自动去网点
+const adaptReq = buildComicAdaptRequest(story, { cast: '- 蜜尔：blonde hair, cat ears', before: '上一楼：刚进咖啡馆', pages: '2', panels: '3-4', monochrome: false });
 assert.ok(adaptReq.user.includes('blonde hair, cat ears'));
 assert.ok(adaptReq.user.includes('刚进咖啡馆'));
 assert.ok(adaptReq.system.includes('@character'));
+assert.ok(adaptReq.system.includes('asymmetric panels'));
+assert.ok(adaptReq.system.includes('-1::looking at viewer::'));
+const colorNeg = buildComicNegative('lowres, bad hands', { monochrome: false, overlayText: true });
+assert.ok(/\bscreentone\b/i.test(colorNeg));
+assert.ok(/\bchromatic aberration\b/i.test(colorNeg));
+
+// 不对称宽窄格位坐标按比例切分（wide > narrow）
+const asymPg = parseComicSectionPage(`@page\n1girl, 1boy, comic page, 3 panels, asymmetric panels\n@panel P1\ntop left narrow panel, hand close-up\n@panel P2\ntop right wide panel, corridor\n@panel P3\nbottom wide panel, face close-up`);
+assert.equal(asymPg.ok, true);
+assert.equal(asymPg.boxes.length, 3);
+assert.ok(asymPg.boxes[1].w > asymPg.boxes[0].w);
+assert.equal(asymPg.boxes[2].w, 1);
 
 // 8) 对白分类与旧 JSON 兼容（不丢弃逐格 visual）
 assert.deepEqual(comicLineKind('「等一下！」'), { kind: 'speech', text: '等一下！' });
