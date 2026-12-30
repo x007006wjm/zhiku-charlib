@@ -27,20 +27,29 @@ const COMIC_CSS = `
 .pc-cbook-foot button{padding:6px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:13px;cursor:pointer}
 .pc-cbook-toc{max-width:560px;width:100%;max-height:76vh;overflow:auto;display:flex;flex-direction:column;gap:8px}
 .pc-cbook-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.08)}
+.pc-comic-work textarea{min-height:220px}
+.pc-comic-work .pc-seg{grid-template-columns:repeat(3,minmax(0,1fr))}
 `;
 
 /**
- * v1.0.3 漫画核心版：
- * 1) 顶部导航新增「漫画」页（彩色/黑白网点、页数、格数、对白叠字与字号、独立画风、AI 额外要求、打开漫画书）
+ * 漫画核心版（v1.0.8 全面修复漫画台协议、负面词隔离、参考图隔离、角色资料喂入与实际发送查看）：
+ * 1) 顶部导航新增「漫画」页（黑白/彩色、页数、格数、尺寸、对白叠字与字号、独立画风、AI 额外要求、打开漫画书）
  * 2) 每楼按钮栏新增 📖「画成漫画」手动触发按钮（不碰酒馆预设，结果独立存在 msg.extra.zhikuComic）
- * 3) 楼层底部渲染漫画页 + 前端本地叠字气泡（说话/心声/旁白/拟声，黑白漫默认竖排）+ 单页重画/编辑/收起/删除
- * 4) 全屏「漫画书阅读器」（翻看全聊天漫画页 + 目录补画未画楼层）
+ * 3) 正文自带 <image>@page…</image> 时直接解析出图；否则提取干净正文 + 本聊天/全局角色完整外貌 + 上楼前情交给 AI 改编漫画台分段协议
+ * 4) 彻底绕开主预设 UCP 冲突与氛围/角色参考图串图（noVibe: true, replaceUcp: true），原生拆出 NovelAI 分角色 chars
+ * 5) 单页提供三页签「本页分镜 / 分镜规划 / 实际发送」工作台，一眼核对实际发给 NovelAI 的提示词
  */
 export function applyComicCore(s) {
     const patch = (a, b) => {
         assert.equal(s.split(a).length, 2, 'applyComicCore anchor mismatch: ' + a.slice(0, 90));
         s = s.replace(a, () => b);
     };
+
+    // ── 0. 让 E.generateFull 支持透传 noVibe 与 replaceUcp（漫画出图必须隔离参考图与全局 UCP 预设）
+    patch(
+        `async function generateFull({ positive, negative, chars = [], width, height, director }) {\n    return run({ positive, negative, chars, width, height, director });\n}`,
+        `async function generateFull({ positive, negative, chars = [], width, height, director, noVibe = false, replaceUcp = false }) {\n    return run({ positive, negative, chars, width, height, director, noVibe, replaceUcp });\n}`
+    );
 
     // ── 1. 顶部导航栏增加「漫画」
     patch(
@@ -52,7 +61,7 @@ export function applyComicCore(s) {
         `const VIEWS = { cast: viewCast, chatlib: viewChatLib, charhist: viewChatHist, charedit: viewCharEdit, outfit: viewOutfit, studio: viewStudio, comic: viewComic,`
     );
 
-    // ── 2. 漫画设置读写 + 漫画页 UI + 核心改编/生图/楼层渲染/漫画书阅读器
+    // ── 2. 漫画设置读写 + 漫画页 UI + 核心改编/生图/楼层渲染/工作台/漫画书阅读器
     patch(
         `function viewStudio(d) {`,
 `const ctx = () => P.SillyTavern?.getContext?.() || {};
@@ -63,6 +72,7 @@ function comicOpts(d = getData()) {
         monochrome: o.monochrome !== false,
         pages: String(o.pages || 'auto'),
         panels: String(o.panels || '3-4'),
+        size: String(o.size || '832x1216'),
         bubble: String(o.bubble || 'overlay'),
         fontSize: String(o.fontSize || 'sm'),
         styleRef: String(o.styleRef || ''),
@@ -83,15 +93,55 @@ function resolveComicStyle(d, co) {
     }
     return { str: d.active ? M.ticketString(d, d.active) : '', neg: d.active ? M.ticketNeg(d, d.active) : '' };
 }
+/** 汇总当前楼层的全部角色完整外貌（本聊天实时档案优先 + 全局出场角色），喂给分镜 AI */
+function buildComicCastText(mesId) {
+    const lines = [];
+    const seen = new Set();
+    const add = (name, aliases, look, outfit, nl) => {
+        const cleanName = String(name || '').trim();
+        if (!cleanName) return;
+        const key = cleanName.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        const aliasTxt = Array.isArray(aliases) && aliases.length ? \`（别名：\${aliases.join('、')}）\` : '';
+        const tags = [look, outfit].map(x => String(x || '').trim()).filter(Boolean).join(', ');
+        const desc = [tags, nl ? \`自然语言外貌：\${nl}\` : ''].filter(Boolean).join('；') || '（未登记外貌，请严格按正文描写）';
+        lines.push(\`- \${cleanName}\${aliasTxt}：\${desc}\`);
+    };
+    try {
+        const globals = C.allChars?.() || [];
+        const byName = new Map(globals.map(ch => [String(ch.name || '').trim(), ch]));
+        const floorEntries = C.chatStateAt?.(mesId) || [];
+        for (const entry of floorEntries) {
+            const g = byName.get(String(entry.name || '').trim());
+            const look = C.tagText?.(entry.appearance) || (g ? C.lookTags?.(g) : '');
+            const outfit = entry.outfitMode === 'fixed' ? (C.tagText?.(entry.outfit) || (g ? C.tagText?.(C.currentOutfit?.(g)?.tags) : '')) : '';
+            add(entry.name, entry.aliases, look, outfit, entry.nl || g?.nl || '');
+        }
+        for (const item of C.currentCast?.() || []) {
+            const ch = item?.char;
+            if (!ch) continue;
+            if (!item.on && !(ch.appearance || []).length && !ch.canonOn) continue;
+            const look = C.lookTags?.(ch) || C.tagText?.(ch.appearance);
+            const outfit = ch.outfitMode === 'fixed' ? C.tagText?.(C.currentOutfit?.(ch)?.tags) : '';
+            add(ch.name, ch.aliases, look, outfit, ch.nl || '');
+        }
+    } catch (e) { console.warn('[智库 · 漫画] 读取角色资料失败', e); }
+    return lines.join('\\n');
+}
 function viewComic(d) {
     const co = comicOpts(d);
     const { groups, artists } = comicStyleOptions(d);
     const chat = ctx()?.chat || [];
     const drawnFloors = chat.filter(m => m?.extra?.zhikuComic?.pages?.length).length;
+    const tavernWarn = N.settings().naiMode === 'tavern'
+        ? '<div class="pc-banwarn pc-mt-s">⚠ 当前为「用酒馆里的 key」，不支持分角色定位（会自动降级合并到主提示词）；推荐改成「填我的 key」或第三方站点以获得最佳漫画台分格效果。</div>'
+        : '';
     return \`
     <section class="pc-card pc-pad">
       <div class="pc-row-between"><h2 class="pc-h2" style="margin:0">漫画（核心版）</h2><button class="pc-btn dark" data-act="opencomicbook">📖 翻看本聊天漫画书\${drawnFloors ? \`（\${drawnFloors} 楼）\` : ''}</button></div>
-      <div class="pc-dim small pc-mt-s">在聊天任意一楼点右上角 📖「画成漫画」，AI 会结合角色库外貌把该楼剧情改编成分镜并逐页画出来；不修改正文原文，不注入酒馆预设。</div>
+      <div class="pc-dim small pc-mt-s">在聊天任意一楼点右上角 📖「画成漫画」，会先剥离状态栏与思考块、带入本聊天和全局角色完整外貌，按漫画台 @page/@panel/@character 协议逐页分角色出图（若该楼已自带 &lt;image&gt;@page…&lt;/image&gt; 则直接画）；不修改正文，不注入酒馆预设。</div>
+      \${tavernWarn}
     </section>
     <section class="pc-card pc-pad pc-mt">
       <b>漫画画面与分镜设置</b>
@@ -101,10 +151,13 @@ function viewComic(d) {
       </div>
       <div class="pc-grid2 pc-mt-s" style="gap:8px">
         <label class="pc-field"><span>每楼画几页</span><select class="pc-input" data-comicopt="pages">
-          \${[['auto', '自动（按剧情长短 1~4 页）'], ['1', '1 页'], ['2', '2 页'], ['3', '3 页'], ['4', '4 页'], ['6', '6 页'], ['8', '8 页']].map(([v, t]) => \`<option value="\${v}" \${co.pages === v ? 'selected' : ''}>\${t}</option>\`).join('')}
+          \${[['auto', '自动（按剧情长短 1~5 页）'], ['1', '1 页'], ['2', '2 页'], ['3', '3 页'], ['4', '4 页'], ['6', '6 页'], ['8', '8 页']].map(([v, t]) => \`<option value="\${v}" \${co.pages === v ? 'selected' : ''}>\${t}</option>\`).join('')}
         </select></label>
         <label class="pc-field"><span>每页几格</span><select class="pc-input" data-comicopt="panels">
           \${[['1-2', '1–2 格（大格精细）'], ['3-4', '3–4 格（推荐）'], ['5-6', '5–6 格（紧凑）']].map(([v, t]) => \`<option value="\${v}" \${co.panels === v ? 'selected' : ''}>\${t}</option>\`).join('')}
+        </select></label>
+        <label class="pc-field"><span>页面尺寸（跨页自动横图）</span><select class="pc-input" data-comicopt="size">
+          \${[['832x1216', '竖页 832×1216（推荐）'], ['1216x832', '横页 1216×832'], ['1024x1024', '方页 1024×1024']].map(([v, t]) => \`<option value="\${v}" \${co.size === v ? 'selected' : ''}>\${t}</option>\`).join('')}
         </select></label>
         <label class="pc-field"><span>对白显示</span><select class="pc-input" data-comicopt="bubble">
           \${[['overlay', '插件本地叠字（推荐，无乱码）'], ['off', '不要对白（纯画面）']].map(([v, t]) => \`<option value="\${v}" \${co.bubble === v ? 'selected' : ''}>\${t}</option>\`).join('')}
@@ -124,32 +177,55 @@ function viewComic(d) {
 }
 
 const comicBusyFloors = new Set();
-async function adaptFloorToComic(mesId, { onlyPageIdx = null } = {}) {
+async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = false } = {}) {
     const c = ctx(), msg = c?.chat?.[mesId];
     if (!msg || msg.is_system) { toastr.warning('这一楼不能画成漫画', '漫画'); return; }
     if (!N.isReady()) { toastr.warning('先到设置里填 NovelAI key', '漫画'); return; }
     if (comicBusyFloors.has(mesId)) { toastr.info('这一楼正在生成漫画，请稍等', '漫画'); return; }
     const d = getData(), co = comicOpts(d);
+    const markerCfg = __mod_marker.settings?.() || {};
     comicBusyFloors.add(mesId);
-    renderFloorComic(mesId, '改编分镜中…');
+    renderFloorComic(mesId, onlyPageIdx != null ? \`准备重画第 \${onlyPageIdx + 1} 页…\` : '改编分镜中…');
     try {
         let store = msg.extra?.zhikuComic;
         if (onlyPageIdx == null || !store?.pages?.[onlyPageIdx]) {
-            const cleanText = buildChatCastExcerpt([msg], 1, 12000);
-            if (!cleanText.trim()) throw new Error('这一楼没有可用的正文内容');
-            const castInfo = C.previewCast().map(p => \`- \${p.name}（在提示词里写 $\${p.name}$ 即可）\`).join('\\n');
-            const pageRule = co.pages === 'auto' ? '按剧情长短安排 1~4 页' : \`安排 \${co.pages} 页\`;
-            const sys = \`你是资深日漫分镜师。请把下面这段剧情改编成漫画分镜 JSON。
-要求：
-1. \${pageRule}，每页 \${co.panels} 格。
-2. 每页写英文 Danbooru 画面提示词（prompt）与每格对白（panels）。出场角色用 $角色名$ 占位，不要重复编造长相。
-3. 对白用中文：说话用「…」，心里话用（…），拟声词如「咚！」，旁白不加引号。每格最多 2 句精炼对白。
-4. 只输出严格 JSON：{"pages":[{"title":"本页标题","prompt":"整页画面英文标签","panels":[{"visual":"该格画面英文标签","lines":["「台词」"]}]}]}。\${co.extraReq ? '\\n额外要求：' + co.extraReq : ''}\`;
-            const userMsg = (castInfo ? \`已登记角色：\\n\${castInfo}\\n\\n\` : '') + \`剧情正文：\\n\${cleanText}\`;
-            toastr.info('正在让 AI 改编漫画分镜…', '智库 · 漫画', { timeOut: 3000 });
-            const raw = await T.askLLM(sys, userMsg, { maxTokens: 4500 });
-            const pages = normalizeComicPages(T.pickJson(raw));
-            if (!pages.length) throw new Error('AI 未能输出有效的漫画分镜，请重试');
+            let pages = [];
+            const nativeBlocks = !forceReadapt ? extractComicBlocks(msg.mes) : [];
+            if (nativeBlocks.length) {
+                pages = nativeBlocks
+                    .map((b, i) => parseComicSectionPage(b.inner, { plan: b.plan, id: \`pg_\${i + 1}\` }))
+                    .filter(p => p.ok);
+            }
+            if (!pages.length) {
+                const story = extractComicStory(msg.mes, { startTag: markerCfg.start, endTag: markerCfg.end }).slice(0, 12000);
+                if (!story.trim()) throw new Error('这一楼去掉状态栏和思考块后没有可用的正文内容');
+                const cast = buildComicCastText(mesId);
+                let before = '';
+                for (let i = mesId - 1; i >= 0; i--) {
+                    const pm = c.chat?.[i];
+                    if (!pm || pm.is_system) continue;
+                    const prevPages = pm.extra?.zhikuComic?.pages;
+                    if (prevPages?.length && prevPages[prevPages.length - 1]?.raw) {
+                        before = prevPages[prevPages.length - 1].raw;
+                        break;
+                    }
+                    const prevStory = extractComicStory(pm.mes, { startTag: markerCfg.start, endTag: markerCfg.end });
+                    if (prevStory) { before = \`上一楼（\${pm.name || (pm.is_user ? 'User' : 'Char')}）：\${prevStory.slice(-1200)}\`; break; }
+                }
+                const { system, user } = buildComicAdaptRequest(story, {
+                    pages: co.pages,
+                    panels: co.panels,
+                    cast,
+                    before,
+                    monochrome: co.monochrome,
+                    extra: co.extraReq,
+                });
+                toastr.info('正在让 AI 改编漫画台分镜…', '智库 · 漫画', { timeOut: 3000 });
+                const want = Number(co.pages) || 5;
+                const raw = await T.askLLM(system, user, { maxTokens: Math.min(12000, 2600 + 1600 * want), temperature: 0.45 });
+                pages = parseComicAdaptOutput(raw);
+            }
+            if (!pages.length) throw new Error('未能解析出有效的漫画页，请重试');
             msg.extra ||= {};
             store = msg.extra.zhikuComic = {
                 pages: pages.map(p => ({ ...p, url: '', monochrome: co.monochrome })),
@@ -160,20 +236,37 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null } = {}) {
             await c.saveChat();
         }
         const style = resolveComicStyle(d, co);
+        const [defW, defH] = String(co.size || '832x1216').split('x').map(Number);
+        const { aqt } = E.extras();
+        const splitOk = !!C.canSplit?.();
         const indices = onlyPageIdx != null ? [onlyPageIdx] : store.pages.map((_, i) => i);
         for (const idx of indices) {
             const pg = store.pages[idx];
             if (!pg) continue;
             renderFloorComic(mesId, \`正在绘制第 \${idx + 1} / \${store.pages.length} 页…\`);
             const mono = pg.monochrome ?? co.monochrome;
-            const expandFn = text => C.expandMarkerPrompt(text, { msgId: mesId });
-            const posRaw = buildComicPagePrompt(pg, { stylePrompt: style.str, monochrome: mono, expand: t => { const r = expandFn(t); return typeof r === 'string' ? r : (r?.text || t); } });
-            const negRaw = buildComicNegative([style.neg, d.options.chatNegative || ''].filter(Boolean).join(', '), { monochrome: mono, overlayText: co.bubble !== 'off' });
-            const { positive, negative } = E.composeStudio({ pos: posRaw, neg: negRaw });
-            const imgData = await E.generateFull({ positive, negative, width: 832, height: 1216 });
+            const expandOne = text => {
+                if (!String(text || '').includes('$')) return String(text || '');
+                const r = C.expandMarkerPrompt(text, { msgId: mesId });
+                return typeof r === 'string' ? r : (r?.text || String(text || ''));
+            };
+            const req = buildComicGenRequest(pg, {
+                stylePrompt: style.str,
+                styleNeg: style.neg,
+                extraNeg: d.options.chatNegative || '',
+                aqt,
+                monochrome: mono,
+                overlayText: co.bubble !== 'off',
+                width: defW || 832,
+                height: defH || 1216,
+                canSplit: splitOk,
+                expand: expandOne,
+            });
+            const imgData = await E.generateFull(req);
             const { url } = await __mod_store.uploadImage(imgData, \`comic_\${mesId}_\${idx}_\${Date.now()}\`);
             pg.url = url;
             pg.monochrome = mono;
+            pg.sent = { positive: req.positive, negative: req.negative, chars: req.chars, size: \`\${req.width}×\${req.height}\` };
             await c.saveChat();
             renderFloorComic(mesId);
         }
@@ -185,6 +278,65 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null } = {}) {
         comicBusyFloors.delete(mesId);
         renderFloorComic(mesId);
     }
+}
+
+function openComicPageEditor(mesId, pageIdx) {
+    const c = ctx(), msg = c?.chat?.[mesId], store = msg?.extra?.zhikuComic, pg = store?.pages?.[pageIdx];
+    if (!pg) return;
+    let tab = 'prompt';
+    let draft = pg.raw || pg.prompt || '';
+    const box = modal(\`<div class="pc-comic-work">
+      <h3 class="pc-h3">第 \${pageIdx + 1} / \${store.pages.length} 页</h3>
+      <div class="pc-hint">\${pg.sent ? \`上次出图：\${esc(pg.sent.size || '')} · \${pg.sent.chars?.length || 0} 个分角色\` : '这一页还没出过图'}</div>
+      <div class="pc-seg pc-mt-s">
+        <button class="on" data-cwtab="prompt">本页分镜</button>
+        <button data-cwtab="plan">分镜规划</button>
+        <button data-cwtab="sent">实际发送</button>
+      </div>
+      <textarea class="pc-textarea mono pc-mt-s" data-cwtext></textarea>
+      <div class="pc-hint" data-cwmsg></div>
+      <div class="pc-actions wrap pc-mt-s">
+        <button class="pc-btn dark" data-cw="redraw">保存并重画这页</button>
+        <button class="pc-btn" data-cw="save">仅保存</button>
+        <button class="pc-btn" data-cw="close">关闭</button>
+      </div>
+    </div>\`);
+    const ta = box.querySelector('[data-cwtext]');
+    const say = m => { box.querySelector('[data-cwmsg]').textContent = m; };
+    const formatSent = () => {
+        if (!pg.sent) return '（还没有发过生图请求，画完一次后即可查看）';
+        const charsTxt = (pg.sent.chars || []).map((ch, i) => \`【分角色 \${i + 1}】\${ch.center ? \` (\${ch.center.x},\${ch.center.y})\` : ''}\\n\${ch.prompt}\${ch.uc ? \`\\n不要：\${ch.uc}\` : ''}\`).join('\\n\\n');
+        return \`【主正面】\\n\${pg.sent.positive || ''}\\n\\n【负面】\\n\${pg.sent.negative || ''}\${charsTxt ? '\\n\\n' + charsTxt : ''}\`;
+    };
+    const drawTab = () => {
+        ta.readOnly = tab !== 'prompt';
+        ta.value = tab === 'prompt' ? draft : tab === 'plan' ? (pg.plan || '（这一页没有分镜规划）') : formatSent();
+        box.querySelectorAll('[data-cwtab]').forEach(b => b.classList.toggle('on', b.dataset.cwtab === tab));
+    };
+    ta.addEventListener('input', () => { if (tab === 'prompt') draft = ta.value; });
+    box.addEventListener('click', async ev => {
+        const tb = ev.target.closest('[data-cwtab]');
+        if (tb) { tab = tb.dataset.cwtab; drawTab(); return; }
+        const act = ev.target.closest('[data-cw]')?.dataset.cw;
+        if (!act) return;
+        if (act === 'close') { box.closeModal(); return; }
+        const trimmed = draft.trim();
+        if (!trimmed) { say('内容不能为空'); return; }
+        if (/^\s*@(?:page|position)\b/i.test(trimmed)) {
+            const parsed = parseComicSectionPage(trimmed, { plan: pg.plan, id: pg.id });
+            if (!parsed.ok) { say('分段格式有误：' + parsed.reason); return; }
+            Object.assign(pg, parsed, { url: pg.url, monochrome: pg.monochrome, sent: pg.sent });
+        } else {
+            pg.raw = '';
+            pg.prompt = trimmed;
+            pg.visual = trimmed;
+        }
+        await c.saveChat();
+        renderFloorComic(mesId);
+        box.closeModal();
+        if (act === 'redraw') void adaptFloorToComic(mesId, { onlyPageIdx: pageIdx });
+    });
+    drawTab();
 }
 
 function renderFloorComic(mesId, statusText = '', errorText = '') {
@@ -234,7 +386,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
             : \`<div style="padding:36px 24px;color:#ccc;font-size:13px">第 \${i + 1} 页等待绘制…</div>\`}
         <div class="pc-comic-bar" hidden>
           <button type="button" data-cm="redraw" data-pi="\${i}">重画这页</button>
-          <button type="button" data-cm="editpg" data-pi="\${i}">编辑本页</button>
+          <button type="button" data-cm="editpg" data-pi="\${i}">分镜 / 实际发送</button>
           \${pg.url ? \`<button type="button" data-cm="zoom" data-pi="\${i}">放大看</button>\` : ''}
         </div>
       </div>\`).join('')}</div>
@@ -247,19 +399,11 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
             if (act === 'book') openComicBook(mesId);
             else if (act === 'toggletext' && store) { store.hideText = !store.hideText; await ctx().saveChat(); renderFloorComic(mesId); }
             else if (act === 'collapse' && store) { store.collapsed = true; await ctx().saveChat(); renderFloorComic(mesId); }
-            else if (act === 'readapt') { if (await confirmBox('重新让 AI 改编并绘制这一楼的漫画？')) void adaptFloorToComic(mesId); }
+            else if (act === 'readapt') { if (await confirmBox('重新让 AI 改编并绘制这一楼的漫画？')) void adaptFloorToComic(mesId, { forceReadapt: true }); }
             else if (act === 'del') { if (await confirmBox('删掉这一楼的漫画？')) { delete msg.extra.zhikuComic; await ctx().saveChat(); renderFloorComic(mesId); } }
             else if (act === 'redraw') void adaptFloorToComic(mesId, { onlyPageIdx: pi });
             else if (act === 'zoom' && store?.pages?.[pi]?.url) openViewer(store.pages[pi].url, store.pages.map(p => p.url).filter(Boolean));
-            else if (act === 'editpg' && store?.pages?.[pi]) {
-                const pg = store.pages[pi];
-                const next = await promptText(\`编辑第 \${pi + 1} 页画面提示词（英文标签）\`, pg.prompt || '', true);
-                if (next != null && next.trim()) {
-                    pg.prompt = next.trim();
-                    await ctx().saveChat();
-                    if (await confirmBox('已保存提示词，现在重画这一页吗？', { ok: '重画', cancel: '先不' })) void adaptFloorToComic(mesId, { onlyPageIdx: pi });
-                }
-            }
+            else if (act === 'editpg' && store?.pages?.[pi]) openComicPageEditor(mesId, pi);
             return;
         }
         const pgBox = ev.target.closest('.pc-comic-page');
@@ -309,7 +453,7 @@ function openComicBook(startFloor = null) {
             \${showToc ? \`<div class="pc-cbook-toc">\${chat.map((m, fid) => {
                 if (!m || m.is_system || m.is_user) return '';
                 const cnt = m.extra?.zhikuComic?.pages?.filter(p => p.url).length || 0;
-                const snippet = String(m.mes || '').replace(/<[^>]+>/g, '').slice(0, 38);
+                const snippet = extractComicStory(m.mes || '').slice(0, 38);
                 return \`<div class="pc-cbook-row">
                   <div style="min-width:0;flex:1"><b>第 \${fid + 1} 楼 · \${esc(m.name || '')}</b><div style="font-size:12px;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">\${esc(snippet)}</div></div>
                   \${cnt ? \`<button type="button" data-cb="jump" data-fid="\${fid}">翻看（\${cnt} 页）</button>\` : \`<button type="button" data-cb="drawfloor" data-fid="\${fid}">画成漫画</button>\`}
