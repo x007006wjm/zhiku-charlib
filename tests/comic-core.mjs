@@ -150,9 +150,11 @@ assert.ok(legacyPrompt.includes('monochrome, greyscale'));
 assert.ok(legacyPrompt.includes('1girl, silver hair'));
 assert.ok(legacyPrompt.includes('2koma'));
 
-const html = renderComicBubblesHtml(pg, { fontSize: '12px', vertical: true, show: true });
-assert.ok(html.includes('pc-cb2 speech v'));
-assert.ok(html.includes('pc-cb2 thought v'));
+const html = renderComicBubblesHtml(pg, { fontSize: 'clamp(8px,2.7cqw,12px)', vertical: false, show: true });
+assert.ok(html.includes('pc-comic-caps'));
+assert.ok(html.includes('pc-cpanel-box'));
+assert.ok(html.includes('pc-cb2 speech'));
+assert.ok(html.includes('pc-cb2 thought'));
 assert.equal(renderComicBubblesHtml(pg, { show: false }), '');
 
 // 9) 重编前严格校验：截断的 <image> 或未闭合标签必须抛错，绝不覆盖旧漫画页

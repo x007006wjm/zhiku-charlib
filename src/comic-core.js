@@ -509,45 +509,46 @@ export function buildComicGenRequest(page, {
     return { positive, negative, chars, width: w, height: h, noVibe: true, replaceUcp: true };
 }
 
-/** 生成前端叠字气泡 HTML（优先使用分段解析出的格位坐标 boxes） */
-export function renderComicBubblesHtml(page, { esc = s => String(s), fontSize = '12px', vertical = false, show = true } = {}) {
+/** 生成前端叠字气泡 HTML：按每格 Flex 容器严格约束在当前格内，默认横排贴格底留出人物面部，零重叠/零越界 */
+export function renderComicBubblesHtml(page, { esc = s => String(s), fontSize = 'clamp(8px,2.7cqw,12px)', vertical = false, show = true } = {}) {
     if (!show || !page) return '';
     const panels = Array.isArray(page.panels) ? page.panels : [];
     const parsedBoxes = Array.isArray(page.boxes) && page.boxes.length === panels.length ? page.boxes : null;
     const boxes = parsedBoxes || panelBoxesFor(panels.length || 1);
-    const base = `font-size:${fontSize} !important;line-height:1.4 !important;font-family:'Noto Serif SC','Songti SC',serif !important;margin:0 !important;letter-spacing:0 !important;text-indent:0 !important`;
-    const vert = vertical ? 'writing-mode:vertical-rl !important;text-orientation:mixed;' : '';
+    const fs = String(fontSize || 'clamp(8px,2.7cqw,12px)');
+    const base = `font-size:${fs} !important;line-height:1.35 !important;font-family:'Noto Serif SC','Songti SC',serif !important;margin:0 !important;letter-spacing:0 !important;text-indent:0 !important`;
     const pct = v => (v * 100).toFixed(2) + '%';
     const out = [];
     const pageLines = (page.pageLines || []).map(x => String(x || '').trim()).filter(Boolean);
     if (pageLines.length) {
-        out.push(`<div class="pc-cb2 narr page" style="left:6px;top:6px;max-width:72%;${base}">${pageLines.map(esc).join('<br>')}</div>`);
+        out.push(`<div class="pc-cb2 narr page" style="position:absolute;left:50%;top:6px;transform:translateX(-50%);max-width:86%;${base}">${pageLines.map(esc).join('<br>')}</div>`);
     }
     panels.forEach((panel, i) => {
         const lines = (panel.lines || []).map(comicLineKind).filter(Boolean);
         if (!lines.length) return;
-        const b = boxes[i] || { x: 0.02, y: i / Math.max(1, panels.length), w: 0.96, h: 1 / Math.max(1, panels.length) };
+        const b = boxes[i] || { x: 0, y: i / Math.max(1, panels.length), w: 1, h: 1 / Math.max(1, panels.length) };
+        const topItems = [];
+        const botItems = [];
         const talk = lines.filter(l => l.kind === 'speech' || l.kind === 'thought');
-        const m = talk.length;
-        let k = 0, narrAt = 0, sfxAt = 0;
+        let talkIdx = 0;
         for (const l of lines) {
             const tx = esc(l.text).replace(/\n+/g, '<br>');
             if (l.kind === 'narr') {
-                out.push(`<div class="pc-cb2 narr" style="left:calc(${pct(b.x)} + 4px);top:calc(${pct(b.y + b.h * 0.04 + narrAt * b.h * 0.16)} + 4px);max-width:calc(${pct(b.w * 0.65)});${base}">${tx}</div>`);
-                narrAt++;
-                continue;
+                topItems.push(`<div class="pc-cb2 narr" style="${base}">${tx}</div>`);
+            } else if (l.kind === 'sfx') {
+                topItems.push(`<div class="pc-cb2 sfx" style="${base};font-size:calc(${fs} * 1.45) !important">${tx}</div>`);
+            } else {
+                const align = talk.length <= 1 ? 'center' : (talkIdx % 2 === 0 ? 'flex-start' : 'flex-end');
+                botItems.push(`<div class="pc-cb2 ${l.kind}${vertical ? ' v' : ''}" style="align-self:${align};${base}">${tx}</div>`);
+                talkIdx++;
             }
-            if (l.kind === 'sfx') {
-                out.push(`<div class="pc-cb2 sfx" style="left:${pct(b.x + b.w * (0.5 + 0.16 * (sfxAt % 2 ? -1 : 1)))};top:${pct(b.y + b.h * (0.45 + 0.12 * sfxAt))};${base};font-size:calc(${fontSize} * 1.75) !important">${tx}</div>`);
-                sfxAt++;
-                continue;
-            }
-            const cx = vertical ? b.x + b.w * Math.max(0.12, 0.84 - 0.22 * k) : b.x + b.w * (m === 1 ? 0.68 : (k % 2 === 0 ? 0.72 : 0.28));
-            const cy = vertical ? b.y + b.h * (0.06 + 0.08 * (k % 2)) : b.y + b.h * (0.06 + (m > 1 ? 0.56 * k / (m - 1) : 0));
-            const lim = vertical ? `max-height:${pct(b.h * 0.64)};` : `max-width:${pct(b.w * 0.6)};`;
-            out.push(`<div class="pc-cb2 ${l.kind}${vertical ? ' v' : ''}" style="left:${pct(cx)};top:${pct(cy)};${lim}${vert}${base}">${tx}</div>`);
-            k++;
         }
+        out.push(
+            `<div class="pc-cpanel-box" style="left:${pct(b.x)};top:${pct(b.y)};width:${pct(b.w)};height:${pct(b.h)}">`
+            + (topItems.length ? `<div class="pc-cp-top">${topItems.join('')}</div>` : '<div></div>')
+            + (botItems.length ? `<div class="pc-cp-bot">${botItems.join('')}</div>` : '')
+            + `</div>`
+        );
     });
-    return out.join('');
+    return out.length ? `<div class="pc-comic-caps">${out.join('')}</div>` : '';
 }

@@ -9,16 +9,21 @@ const COMIC_CSS = `
 .pc-comic-btns button.danger{color:#d9897e;border-color:rgba(217,137,126,.45)}
 .pc-comic-pages{display:flex;flex-direction:column;gap:12px;align-items:center}
 .pc-comic-page{position:relative;width:fit-content;max-width:100%;border-radius:8px;overflow:hidden;line-height:0;background:#111;box-shadow:0 4px 16px rgba(0,0,0,.22)}
+.pc-comic-art{position:relative;display:block;width:fit-content;max-width:100%;line-height:0}
 .pc-comic-page img{display:block;max-width:100%;max-height:640px;width:auto;height:auto;object-fit:contain;cursor:pointer}
 .pc-comic-bar{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;padding:6px;background:rgba(0,0,0,.62);line-height:1.4}
 .pc-comic-bar button{padding:3px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:12px;cursor:pointer}
 .pc-comic-fold{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;border:0;background:rgba(128,128,128,.16);color:inherit;font-size:13px;cursor:pointer}
 .pc-comic-err{padding:8px 12px;border-radius:8px;border:1px solid rgba(220,90,80,.55);background:rgba(220,90,80,.12);font-size:12.5px;line-height:1.6}
-.pc-cb2{position:absolute;z-index:2;pointer-events:none;box-sizing:border-box;padding:5px 8px;color:#1d1612!important;text-shadow:none!important;word-break:break-word}
-.pc-cb2.speech{background:rgba(255,255,255,.92);border:1.5px solid #222;border-radius:14px;transform:translate(-50%,0);box-shadow:0 2px 6px rgba(0,0,0,.18)}
-.pc-cb2.thought{background:rgba(255,255,255,.88);border:1.5px dashed #444;border-radius:18px;transform:translate(-50%,0)}
-.pc-cb2.narr{background:rgba(250,245,234,.92);border:1px solid #333;border-radius:3px}
-.pc-cb2.sfx{background:transparent;border:0;color:#fff!important;font-weight:800!important;text-shadow:-1px -1px 0 #111,1px -1px 0 #111,-1px 1px 0 #111,1px 1px 0 #111!important;transform:translate(-50%,-50%)}
+.pc-comic-caps{position:absolute!important;inset:0!important;z-index:2;pointer-events:none;container-type:inline-size;margin:0!important;padding:0!important;overflow:hidden}
+.pc-cpanel-box{position:absolute!important;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;padding:4px 5px;gap:2px;overflow:hidden;pointer-events:none}
+.pc-cp-top{display:flex;flex-direction:column;align-items:flex-start;gap:2px;max-width:100%}
+.pc-cp-bot{display:flex;flex-direction:column;align-items:center;gap:3px;width:100%;max-width:100%}
+.pc-cb2{position:relative;pointer-events:none;box-sizing:border-box;max-width:94%;padding:2px 7px;color:#1d1612!important;text-shadow:none!important;word-break:break-word;font-weight:500!important}
+.pc-cb2.speech{background:rgba(255,255,255,.88);border:1.2px solid rgba(28,24,20,.82);border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.22)}
+.pc-cb2.thought{background:rgba(255,255,255,.84);border:1.2px dashed rgba(55,50,45,.82);border-radius:12px}
+.pc-cb2.narr{background:rgba(24,20,18,.82);color:#faf6ee!important;border:1px solid rgba(255,255,255,.22);border-radius:4px;padding:2px 6px}
+.pc-cb2.sfx{background:transparent;border:0;color:#fff!important;font-weight:800!important;text-shadow:-1px -1px 0 #111,1px -1px 0 #111,-1px 1px 0 #111,1px 1px 0 #111!important;padding:0 2px}
 .pc-cbook{position:fixed;inset:0;z-index:41000;background:rgba(12,12,16,.95);color:#f4efe4;display:flex;flex-direction:column;text-shadow:none!important}
 .pc-cbook-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.12);font-size:13.5px}
 .pc-cbook-top button{padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;font-size:12.5px;cursor:pointer}
@@ -69,7 +74,7 @@ export function applyComicCore(s) {
     patch(
         `function viewStudio(d) {`,
 `const ctx = () => P.SillyTavern?.getContext?.() || {};
-const COMIC_FONT_SIZES = { xs: '10px', sm: '12px', md: '14px', lg: '16px', off: '' };
+const COMIC_FONT_SIZES = { xs: 'clamp(7px,2.2cqw,10px)', sm: 'clamp(8px,2.7cqw,12px)', md: 'clamp(10px,3.3cqw,14.5px)', lg: 'clamp(12px,4cqw,17px)', off: '' };
 function comicOpts(d = getData()) {
     const o = d.options.comic ||= {};
     return {
@@ -258,7 +263,7 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
             const pg = store.pages[idx];
             if (!pg) continue;
             renderFloorComic(mesId, \`正在绘制第 \${idx + 1} / \${store.pages.length} 页…\`);
-            const mono = pg.monochrome ?? co.monochrome;
+            const mono = onlyPageIdx != null ? co.monochrome : (pg.monochrome ?? co.monochrome);
             const expandOne = text => {
                 if (!String(text || '').includes('$')) return String(text || '');
                 const r = C.expandMarkerPrompt(text, { msgId: mesId });
@@ -392,7 +397,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
     const pages = store?.pages || [];
     const pendingCount = pages.filter(p => !p.url).length;
     const showBubble = co.bubble !== 'off' && !store?.hideText;
-    const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
+    const fs = COMIC_FONT_SIZES[co.fontSize] || COMIC_FONT_SIZES.sm;
     host.innerHTML = \`<div class="pc-comic-wrap">
       <div class="pc-comic-head"><b>📖 漫画\${pages.length ? \` · \${pages.length} 页\` : ''}\${statusText ? \` · \${esc(statusText)}\` : ''}</b>
         <div class="pc-comic-btns">
@@ -406,7 +411,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
       </div>
       \${errorText ? \`<div class="pc-comic-err" style="margin-bottom:8px">\${esc(errorText)}</div>\` : ''}
       <div class="pc-comic-pages">\${pages.map((pg, i) => \`<div class="pc-comic-page" data-cpg="\${i}">
-        \${pg.url ? \`<img src="\${esc(pg.url)}" loading="lazy" alt="第 \${i + 1} 页">\${renderComicBubblesHtml(pg, { esc, fontSize: fs, vertical: !!(pg.monochrome ?? co.monochrome), show: showBubble })}\`
+        \${pg.url ? \`<div class="pc-comic-art"><img src="\${esc(pg.url)}" loading="lazy" alt="第 \${i + 1} 页">\${renderComicBubblesHtml(pg, { esc, fontSize: fs, vertical: false, show: showBubble })}</div>\`
             : \`<div style="padding:28px 20px;color:#ccc;font-size:13px;line-height:1.6;text-align:center">第 \${i + 1} 页\${pg.error ? '绘制失败：' + esc(pg.error) : '等待绘制…'}<div style="margin-top:8px"><button type="button" data-cm="redraw" data-pi="\${i}" style="padding:4px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.12);color:#fff;cursor:pointer;font-size:12px">\${pg.error ? '重试这一页' : '绘制这一页'}</button></div></div>\`}
         <div class="pc-comic-bar" hidden>
           <button type="button" data-cm="redraw" data-pi="\${i}">重画这页</button>
@@ -443,7 +448,7 @@ function openComicBook(startFloor = null) {
     DOC.getElementById('pc-cbook')?.remove();
     const chat = ctx()?.chat || [];
     const co = comicOpts();
-    const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
+    const fs = COMIC_FONT_SIZES[co.fontSize] || COMIC_FONT_SIZES.sm;
     let showToc = false, hideText = false, spreadMode = false, zoomScale = 1;
     const collect = () => {
         const list = [];
@@ -503,7 +508,7 @@ function openComicBook(startFloor = null) {
             toastr.error(err?.message || '下载失败', '智库 · 漫画');
         }
     };
-    const renderPageCard = item => \`<div class="pc-comic-page" style="max-height:80vh"><img src="\${esc(item.pg.url)}" style="max-height:78vh">\${renderComicBubblesHtml(item.pg, { esc, fontSize: fs, vertical: !!(item.pg.monochrome ?? co.monochrome), show: co.bubble !== 'off' && !hideText })}</div>\`;
+    const renderPageCard = item => \`<div class="pc-comic-page" style="max-height:80vh"><div class="pc-comic-art"><img src="\${esc(item.pg.url)}" style="max-height:78vh">\${renderComicBubblesHtml(item.pg, { esc, fontSize: fs, vertical: false, show: co.bubble !== 'off' && !hideText })}</div></div>\`;
     const draw = () => {
         items = collect();
         if (cur >= items.length) cur = Math.max(0, items.length - 1);

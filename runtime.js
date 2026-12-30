@@ -1016,47 +1016,48 @@ function buildComicGenRequest(page, {
     return { positive, negative, chars, width: w, height: h, noVibe: true, replaceUcp: true };
 }
 
-/** 生成前端叠字气泡 HTML（优先使用分段解析出的格位坐标 boxes） */
-function renderComicBubblesHtml(page, { esc = s => String(s), fontSize = '12px', vertical = false, show = true } = {}) {
+/** 生成前端叠字气泡 HTML：按每格 Flex 容器严格约束在当前格内，默认横排贴格底留出人物面部，零重叠/零越界 */
+function renderComicBubblesHtml(page, { esc = s => String(s), fontSize = 'clamp(8px,2.7cqw,12px)', vertical = false, show = true } = {}) {
     if (!show || !page) return '';
     const panels = Array.isArray(page.panels) ? page.panels : [];
     const parsedBoxes = Array.isArray(page.boxes) && page.boxes.length === panels.length ? page.boxes : null;
     const boxes = parsedBoxes || panelBoxesFor(panels.length || 1);
-    const base = `font-size:${fontSize} !important;line-height:1.4 !important;font-family:'Noto Serif SC','Songti SC',serif !important;margin:0 !important;letter-spacing:0 !important;text-indent:0 !important`;
-    const vert = vertical ? 'writing-mode:vertical-rl !important;text-orientation:mixed;' : '';
+    const fs = String(fontSize || 'clamp(8px,2.7cqw,12px)');
+    const base = `font-size:${fs} !important;line-height:1.35 !important;font-family:'Noto Serif SC','Songti SC',serif !important;margin:0 !important;letter-spacing:0 !important;text-indent:0 !important`;
     const pct = v => (v * 100).toFixed(2) + '%';
     const out = [];
     const pageLines = (page.pageLines || []).map(x => String(x || '').trim()).filter(Boolean);
     if (pageLines.length) {
-        out.push(`<div class="pc-cb2 narr page" style="left:6px;top:6px;max-width:72%;${base}">${pageLines.map(esc).join('<br>')}</div>`);
+        out.push(`<div class="pc-cb2 narr page" style="position:absolute;left:50%;top:6px;transform:translateX(-50%);max-width:86%;${base}">${pageLines.map(esc).join('<br>')}</div>`);
     }
     panels.forEach((panel, i) => {
         const lines = (panel.lines || []).map(comicLineKind).filter(Boolean);
         if (!lines.length) return;
-        const b = boxes[i] || { x: 0.02, y: i / Math.max(1, panels.length), w: 0.96, h: 1 / Math.max(1, panels.length) };
+        const b = boxes[i] || { x: 0, y: i / Math.max(1, panels.length), w: 1, h: 1 / Math.max(1, panels.length) };
+        const topItems = [];
+        const botItems = [];
         const talk = lines.filter(l => l.kind === 'speech' || l.kind === 'thought');
-        const m = talk.length;
-        let k = 0, narrAt = 0, sfxAt = 0;
+        let talkIdx = 0;
         for (const l of lines) {
             const tx = esc(l.text).replace(/\n+/g, '<br>');
             if (l.kind === 'narr') {
-                out.push(`<div class="pc-cb2 narr" style="left:calc(${pct(b.x)} + 4px);top:calc(${pct(b.y + b.h * 0.04 + narrAt * b.h * 0.16)} + 4px);max-width:calc(${pct(b.w * 0.65)});${base}">${tx}</div>`);
-                narrAt++;
-                continue;
+                topItems.push(`<div class="pc-cb2 narr" style="${base}">${tx}</div>`);
+            } else if (l.kind === 'sfx') {
+                topItems.push(`<div class="pc-cb2 sfx" style="${base};font-size:calc(${fs} * 1.45) !important">${tx}</div>`);
+            } else {
+                const align = talk.length <= 1 ? 'center' : (talkIdx % 2 === 0 ? 'flex-start' : 'flex-end');
+                botItems.push(`<div class="pc-cb2 ${l.kind}${vertical ? ' v' : ''}" style="align-self:${align};${base}">${tx}</div>`);
+                talkIdx++;
             }
-            if (l.kind === 'sfx') {
-                out.push(`<div class="pc-cb2 sfx" style="left:${pct(b.x + b.w * (0.5 + 0.16 * (sfxAt % 2 ? -1 : 1)))};top:${pct(b.y + b.h * (0.45 + 0.12 * sfxAt))};${base};font-size:calc(${fontSize} * 1.75) !important">${tx}</div>`);
-                sfxAt++;
-                continue;
-            }
-            const cx = vertical ? b.x + b.w * Math.max(0.12, 0.84 - 0.22 * k) : b.x + b.w * (m === 1 ? 0.68 : (k % 2 === 0 ? 0.72 : 0.28));
-            const cy = vertical ? b.y + b.h * (0.06 + 0.08 * (k % 2)) : b.y + b.h * (0.06 + (m > 1 ? 0.56 * k / (m - 1) : 0));
-            const lim = vertical ? `max-height:${pct(b.h * 0.64)};` : `max-width:${pct(b.w * 0.6)};`;
-            out.push(`<div class="pc-cb2 ${l.kind}${vertical ? ' v' : ''}" style="left:${pct(cx)};top:${pct(cy)};${lim}${vert}${base}">${tx}</div>`);
-            k++;
         }
+        out.push(
+            `<div class="pc-cpanel-box" style="left:${pct(b.x)};top:${pct(b.y)};width:${pct(b.w)};height:${pct(b.h)}">`
+            + (topItems.length ? `<div class="pc-cp-top">${topItems.join('')}</div>` : '<div></div>')
+            + (botItems.length ? `<div class="pc-cp-bot">${botItems.join('')}</div>` : '')
+            + `</div>`
+        );
     });
-    return out.join('');
+    return out.length ? `<div class="pc-comic-caps">${out.join('')}</div>` : '';
 }
 
 // 角色库 & 衣柜深化纯逻辑函数（同人角色外貌合成、角色生图景别过滤、正文 40 楼提取、内容拦截识别与分段合并）
@@ -1761,7 +1762,7 @@ function deleteUcpPreset(presets, id) {
     return normalizeUcpPresets(presets).filter(p => p.id !== target);
 }
 
-// 智库 · 原生扩展版 v1.0.9（二改自从前佬的智绘姬）
+// 智库 · 原生扩展版 v1.0.10（二改自从前佬的智绘姬）
 // 不需要智绘姬，填 NovelAI key 就能用。
 // NovelAI 请求格式参考了智绘姬（作者：从前跟你一样，https://github.com/damoshen123/st-chatu8，AFPL v9）。
 const P = (() => { try { if (window.parent && window.parent !== window && window.parent.document) return window.parent; } catch (e) { /* 跨域 */ } return window; })();
@@ -1779,7 +1780,7 @@ const __shim = {
     get extension_settings() { return __ctx().extensionSettings; },
 };
 
-globalThis.__PC_VERSION = '1.0.9';
+globalThis.__PC_VERSION = '1.0.10';
 
 // ───── model.js ─────
 const __mod_model = (() => {
@@ -6860,7 +6861,7 @@ function addArtistPrefix(text, names) {
 }
 
 const ctx = () => P.SillyTavern?.getContext?.() || {};
-const COMIC_FONT_SIZES = { xs: '10px', sm: '12px', md: '14px', lg: '16px', off: '' };
+const COMIC_FONT_SIZES = { xs: 'clamp(7px,2.2cqw,10px)', sm: 'clamp(8px,2.7cqw,12px)', md: 'clamp(10px,3.3cqw,14.5px)', lg: 'clamp(12px,4cqw,17px)', off: '' };
 function comicOpts(d = getData()) {
     const o = d.options.comic ||= {};
     return {
@@ -7049,7 +7050,7 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
             const pg = store.pages[idx];
             if (!pg) continue;
             renderFloorComic(mesId, `正在绘制第 ${idx + 1} / ${store.pages.length} 页…`);
-            const mono = pg.monochrome ?? co.monochrome;
+            const mono = onlyPageIdx != null ? co.monochrome : (pg.monochrome ?? co.monochrome);
             const expandOne = text => {
                 if (!String(text || '').includes('$')) return String(text || '');
                 const r = C.expandMarkerPrompt(text, { msgId: mesId });
@@ -7183,7 +7184,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
     const pages = store?.pages || [];
     const pendingCount = pages.filter(p => !p.url).length;
     const showBubble = co.bubble !== 'off' && !store?.hideText;
-    const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
+    const fs = COMIC_FONT_SIZES[co.fontSize] || COMIC_FONT_SIZES.sm;
     host.innerHTML = `<div class="pc-comic-wrap">
       <div class="pc-comic-head"><b>📖 漫画${pages.length ? ` · ${pages.length} 页` : ''}${statusText ? ` · ${esc(statusText)}` : ''}</b>
         <div class="pc-comic-btns">
@@ -7197,7 +7198,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
       </div>
       ${errorText ? `<div class="pc-comic-err" style="margin-bottom:8px">${esc(errorText)}</div>` : ''}
       <div class="pc-comic-pages">${pages.map((pg, i) => `<div class="pc-comic-page" data-cpg="${i}">
-        ${pg.url ? `<img src="${esc(pg.url)}" loading="lazy" alt="第 ${i + 1} 页">${renderComicBubblesHtml(pg, { esc, fontSize: fs, vertical: !!(pg.monochrome ?? co.monochrome), show: showBubble })}`
+        ${pg.url ? `<div class="pc-comic-art"><img src="${esc(pg.url)}" loading="lazy" alt="第 ${i + 1} 页">${renderComicBubblesHtml(pg, { esc, fontSize: fs, vertical: false, show: showBubble })}</div>`
             : `<div style="padding:28px 20px;color:#ccc;font-size:13px;line-height:1.6;text-align:center">第 ${i + 1} 页${pg.error ? '绘制失败：' + esc(pg.error) : '等待绘制…'}<div style="margin-top:8px"><button type="button" data-cm="redraw" data-pi="${i}" style="padding:4px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.12);color:#fff;cursor:pointer;font-size:12px">${pg.error ? '重试这一页' : '绘制这一页'}</button></div></div>`}
         <div class="pc-comic-bar" hidden>
           <button type="button" data-cm="redraw" data-pi="${i}">重画这页</button>
@@ -7234,7 +7235,7 @@ function openComicBook(startFloor = null) {
     DOC.getElementById('pc-cbook')?.remove();
     const chat = ctx()?.chat || [];
     const co = comicOpts();
-    const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
+    const fs = COMIC_FONT_SIZES[co.fontSize] || COMIC_FONT_SIZES.sm;
     let showToc = false, hideText = false, spreadMode = false, zoomScale = 1;
     const collect = () => {
         const list = [];
@@ -7294,7 +7295,7 @@ function openComicBook(startFloor = null) {
             toastr.error(err?.message || '下载失败', '智库 · 漫画');
         }
     };
-    const renderPageCard = item => `<div class="pc-comic-page" style="max-height:80vh"><img src="${esc(item.pg.url)}" style="max-height:78vh">${renderComicBubblesHtml(item.pg, { esc, fontSize: fs, vertical: !!(item.pg.monochrome ?? co.monochrome), show: co.bubble !== 'off' && !hideText })}</div>`;
+    const renderPageCard = item => `<div class="pc-comic-page" style="max-height:80vh"><div class="pc-comic-art"><img src="${esc(item.pg.url)}" style="max-height:78vh">${renderComicBubblesHtml(item.pg, { esc, fontSize: fs, vertical: false, show: co.bubble !== 'off' && !hideText })}</div></div>`;
     const draw = () => {
         items = collect();
         if (cur >= items.length) cur = Math.max(0, items.length - 1);
@@ -11367,7 +11368,7 @@ function injectCss() {
 #pc-root.pc-overlay.open { display: block !important; }
 #toast-container { z-index: 2147483600 !important; }
 `;
-    style.textContent += "\n.pc-comic-wrap{margin:12px 0;padding:10px;border-radius:12px;background:var(--SmartThemeBlurTintColor,rgba(128,128,128,.12));text-shadow:none!important}\n.pc-comic-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:13px}\n.pc-comic-head b{font-weight:600}\n.pc-comic-btns{display:flex;gap:6px;flex-wrap:wrap}\n.pc-comic-btns button{padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.35);background:rgba(128,128,128,.12);color:inherit;font-size:12px;cursor:pointer}\n.pc-comic-btns button.danger{color:#d9897e;border-color:rgba(217,137,126,.45)}\n.pc-comic-pages{display:flex;flex-direction:column;gap:12px;align-items:center}\n.pc-comic-page{position:relative;width:fit-content;max-width:100%;border-radius:8px;overflow:hidden;line-height:0;background:#111;box-shadow:0 4px 16px rgba(0,0,0,.22)}\n.pc-comic-page img{display:block;max-width:100%;max-height:640px;width:auto;height:auto;object-fit:contain;cursor:pointer}\n.pc-comic-bar{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;padding:6px;background:rgba(0,0,0,.62);line-height:1.4}\n.pc-comic-bar button{padding:3px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:12px;cursor:pointer}\n.pc-comic-fold{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;border:0;background:rgba(128,128,128,.16);color:inherit;font-size:13px;cursor:pointer}\n.pc-comic-err{padding:8px 12px;border-radius:8px;border:1px solid rgba(220,90,80,.55);background:rgba(220,90,80,.12);font-size:12.5px;line-height:1.6}\n.pc-cb2{position:absolute;z-index:2;pointer-events:none;box-sizing:border-box;padding:5px 8px;color:#1d1612!important;text-shadow:none!important;word-break:break-word}\n.pc-cb2.speech{background:rgba(255,255,255,.92);border:1.5px solid #222;border-radius:14px;transform:translate(-50%,0);box-shadow:0 2px 6px rgba(0,0,0,.18)}\n.pc-cb2.thought{background:rgba(255,255,255,.88);border:1.5px dashed #444;border-radius:18px;transform:translate(-50%,0)}\n.pc-cb2.narr{background:rgba(250,245,234,.92);border:1px solid #333;border-radius:3px}\n.pc-cb2.sfx{background:transparent;border:0;color:#fff!important;font-weight:800!important;text-shadow:-1px -1px 0 #111,1px -1px 0 #111,-1px 1px 0 #111,1px 1px 0 #111!important;transform:translate(-50%,-50%)}\n.pc-cbook{position:fixed;inset:0;z-index:41000;background:rgba(12,12,16,.95);color:#f4efe4;display:flex;flex-direction:column;text-shadow:none!important}\n.pc-cbook-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.12);font-size:13.5px}\n.pc-cbook-top button{padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;font-size:12.5px;cursor:pointer}\n.pc-cbook-stage{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px}\n.pc-cbook-spread{display:flex;align-items:center;justify-content:center;gap:6px;transform-origin:center center;transition:transform .16s ease}\n.pc-cbook-spread .pc-comic-page img{max-height:76vh;max-width:46vw}\n.pc-cbook-single{display:flex;align-items:center;justify-content:center;transform-origin:center center;transition:transform .16s ease}\n.pc-cbook-foot{display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 14px;border-top:1px solid rgba(255,255,255,.12);flex-wrap:wrap}\n.pc-cbook-foot button{padding:6px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:13px;cursor:pointer}\n.pc-cbook-foot button:disabled{opacity:.4;cursor:default}\n.pc-cbook-toc{max-width:560px;width:100%;max-height:76vh;overflow:auto;display:flex;flex-direction:column;gap:8px}\n.pc-cbook-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.08)}\n.pc-comic-work textarea{min-height:220px}\n.pc-comic-work .pc-seg{grid-template-columns:repeat(3,minmax(0,1fr))}\n";
+    style.textContent += "\n.pc-comic-wrap{margin:12px 0;padding:10px;border-radius:12px;background:var(--SmartThemeBlurTintColor,rgba(128,128,128,.12));text-shadow:none!important}\n.pc-comic-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:13px}\n.pc-comic-head b{font-weight:600}\n.pc-comic-btns{display:flex;gap:6px;flex-wrap:wrap}\n.pc-comic-btns button{padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.35);background:rgba(128,128,128,.12);color:inherit;font-size:12px;cursor:pointer}\n.pc-comic-btns button.danger{color:#d9897e;border-color:rgba(217,137,126,.45)}\n.pc-comic-pages{display:flex;flex-direction:column;gap:12px;align-items:center}\n.pc-comic-page{position:relative;width:fit-content;max-width:100%;border-radius:8px;overflow:hidden;line-height:0;background:#111;box-shadow:0 4px 16px rgba(0,0,0,.22)}\n.pc-comic-art{position:relative;display:block;width:fit-content;max-width:100%;line-height:0}\n.pc-comic-page img{display:block;max-width:100%;max-height:640px;width:auto;height:auto;object-fit:contain;cursor:pointer}\n.pc-comic-bar{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;padding:6px;background:rgba(0,0,0,.62);line-height:1.4}\n.pc-comic-bar button{padding:3px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:12px;cursor:pointer}\n.pc-comic-fold{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;border:0;background:rgba(128,128,128,.16);color:inherit;font-size:13px;cursor:pointer}\n.pc-comic-err{padding:8px 12px;border-radius:8px;border:1px solid rgba(220,90,80,.55);background:rgba(220,90,80,.12);font-size:12.5px;line-height:1.6}\n.pc-comic-caps{position:absolute!important;inset:0!important;z-index:2;pointer-events:none;container-type:inline-size;margin:0!important;padding:0!important;overflow:hidden}\n.pc-cpanel-box{position:absolute!important;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;padding:4px 5px;gap:2px;overflow:hidden;pointer-events:none}\n.pc-cp-top{display:flex;flex-direction:column;align-items:flex-start;gap:2px;max-width:100%}\n.pc-cp-bot{display:flex;flex-direction:column;align-items:center;gap:3px;width:100%;max-width:100%}\n.pc-cb2{position:relative;pointer-events:none;box-sizing:border-box;max-width:94%;padding:2px 7px;color:#1d1612!important;text-shadow:none!important;word-break:break-word;font-weight:500!important}\n.pc-cb2.speech{background:rgba(255,255,255,.88);border:1.2px solid rgba(28,24,20,.82);border-radius:10px;box-shadow:0 1px 4px rgba(0,0,0,.22)}\n.pc-cb2.thought{background:rgba(255,255,255,.84);border:1.2px dashed rgba(55,50,45,.82);border-radius:12px}\n.pc-cb2.narr{background:rgba(24,20,18,.82);color:#faf6ee!important;border:1px solid rgba(255,255,255,.22);border-radius:4px;padding:2px 6px}\n.pc-cb2.sfx{background:transparent;border:0;color:#fff!important;font-weight:800!important;text-shadow:-1px -1px 0 #111,1px -1px 0 #111,-1px 1px 0 #111,1px 1px 0 #111!important;padding:0 2px}\n.pc-cbook{position:fixed;inset:0;z-index:41000;background:rgba(12,12,16,.95);color:#f4efe4;display:flex;flex-direction:column;text-shadow:none!important}\n.pc-cbook-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.12);font-size:13.5px}\n.pc-cbook-top button{padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;font-size:12.5px;cursor:pointer}\n.pc-cbook-stage{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px}\n.pc-cbook-spread{display:flex;align-items:center;justify-content:center;gap:6px;transform-origin:center center;transition:transform .16s ease}\n.pc-cbook-spread .pc-comic-page img{max-height:76vh;max-width:46vw}\n.pc-cbook-single{display:flex;align-items:center;justify-content:center;transform-origin:center center;transition:transform .16s ease}\n.pc-cbook-foot{display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 14px;border-top:1px solid rgba(255,255,255,.12);flex-wrap:wrap}\n.pc-cbook-foot button{padding:6px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:13px;cursor:pointer}\n.pc-cbook-foot button:disabled{opacity:.4;cursor:default}\n.pc-cbook-toc{max-width:560px;width:100%;max-height:76vh;overflow:auto;display:flex;flex-direction:column;gap:8px}\n.pc-cbook-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.08)}\n.pc-comic-work textarea{min-height:220px}\n.pc-comic-work .pc-seg{grid-template-columns:repeat(3,minmax(0,1fr))}\n";
     style.textContent += "\n/* ── NAI 4.5 角色权重控件 ── */\n.pc-rw-box{margin-top:10px;padding:10px 12px;border-radius:12px;border:1px solid var(--pc-dash);background:var(--pc-paper-2)}\n.pc-rw-row{display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap}\n.pc-rw-row input[type=\"range\"]{flex:1;min-width:140px;accent-color:var(--pc-gold);cursor:pointer}\n.pc-rw-num{width:72px!important;padding:4px 8px!important;text-align:center;font-family:var(--pc-font-label);font-size:13px!important;border-radius:8px;border:1px solid var(--pc-dash);background:var(--pc-paper);color:var(--pc-ink)}\n.pc-set-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}\n.pc-set-head .pc-pagetitle{margin:0}\n\n/* ── 外观主题色块选项 ── */\n.pc-theme-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px;margin-top:6px}\n.pc-theme-btn{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:12px;border:1.5px solid var(--pc-dash);background:var(--pc-paper);color:var(--pc-ink);font-size:13px;cursor:pointer;text-align:left;transition:border-color .15s,background-color .15s}\n.pc-theme-btn.on{border-color:var(--pc-gold);background:var(--pc-paper-2);font-weight:600}\n.pc-theme-dot{width:16px;height:16px;flex:none;border-radius:50%;border:1px solid rgba(128,128,128,.45)}\n\n/* ── Claude 暖纸白日主题（复刻上游 0.9.59 day.css） ── */\nhtml.pc-day-claude:not(.pc-night) :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  color-scheme:light;\n  --pc-mist:#f1efe8!important;\n  --pc-paper:#faf9f5!important;\n  --pc-paper-2:#ebe8df!important;\n  --pc-paper-user:#e6e2d8!important;\n  --pc-ink:#332f2a!important;\n  --pc-ink-soft:#635d54!important;\n  --pc-gold:#a84c32!important;\n  --pc-wax:#a84c32!important;\n  --pc-dash:#d4cfc3!important;\n  --pc-danger:#982f25!important;\n  accent-color:#a84c32;\n}\nhtml.pc-day-claude:not(.pc-night) #pc-root{background-color:#f1efe8!important;background-image:radial-gradient(rgba(51,47,42,.08) 1px,transparent 1px)!important}\nhtml.pc-day-claude:not(.pc-night) #pc-root :is(.pc-btn.dark,.pc-switch input:checked+span,.pc-pill.on,.pc-seg button.on,.pc-use.on),\nhtml.pc-day-claude:not(.pc-night) :is(.pc-modal-backdrop,.pc-sheet-backdrop) .pc-btn.dark{\n  background:#a84c32!important;color:#faf9f5!important;border-color:transparent!important;\n}\nhtml.pc-day-claude:not(.pc-night) #pc-root .pc-nav-ind{background:#a84c32!important}\nhtml.pc-day-claude:not(.pc-night) #pc-root .pc-nav .pc-pill.on{background:transparent!important;color:#faf9f5!important;border-color:#a84c32!important}\n\n/* ── 夜间主题：Claude 深色 / Nature 暗绿 / 曜石极简 ── */\nhtml.pc-night :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  color-scheme:dark;\n  --pc-shadow:0 4px 12px rgba(0,0,0,.42);\n}\nhtml.pc-night.pc-nt-claude :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  --pc-mist:#141413!important;--pc-paper:#1a1918!important;--pc-paper-2:#262624!important;--pc-paper-user:#1f1e1d!important;\n  --pc-ink:#faf9f5!important;--pc-ink-soft:#b0aea5!important;--pc-gold:#d97757!important;--pc-wax:#d97757!important;\n  --pc-dash:#3d3d3a!important;--pc-danger:#efa099!important;--pc-strong-bg:#d97757;--pc-strong-fg:#141413;\n}\nhtml.pc-night.pc-nt-nature :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  --pc-mist:#191f1e!important;--pc-paper:#232b29!important;--pc-paper-2:#323e39!important;--pc-paper-user:#2c3632!important;\n  --pc-ink:#edf1e8!important;--pc-ink-soft:#becbbd!important;--pc-gold:#b1d2b2!important;--pc-wax:#b1d2b2!important;\n  --pc-dash:rgba(237,241,232,.22)!important;--pc-danger:#efa099!important;--pc-strong-bg:#b1d2b2;--pc-strong-fg:#17291c;\n}\nhtml.pc-night.pc-nt-mono :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  --pc-mist:#141518!important;--pc-paper:#1d1f24!important;--pc-paper-2:#282b32!important;--pc-paper-user:#23262c!important;\n  --pc-ink:#f0f1f4!important;--pc-ink-soft:#a6acb8!important;--pc-gold:#d4a359!important;--pc-wax:#d4a359!important;\n  --pc-dash:rgba(240,241,244,.22)!important;--pc-danger:#f09a93!important;--pc-strong-bg:#f0f1f4;--pc-strong-fg:#141518;\n}\nhtml.pc-night #pc-root{background-color:var(--pc-mist)!important;background-image:radial-gradient(rgba(255,255,255,.04) 1px,transparent 1px)!important}\nhtml.pc-night #pc-root :is(.pc-card,.pc-fold,.pc-sheet,.pc-modal,.pc-ticket,.pc-who,.pc-outbox,.pc-odres){background:var(--pc-paper)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root :is(.pc-input,.pc-textarea,select.pc-input,.pc-quote,.pc-mini-select){background:var(--pc-paper-2)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root :is(.pc-btn,.pc-pill,.pc-round,.pc-icon-btn,.pc-seg button,.pc-sp-shots button,.pc-gal-add){background:var(--pc-paper-2)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root :is(.pc-btn.dark,.pc-pill.on,.pc-seg button.on,.pc-sp-shots button.on,.pc-use.on,.pc-switch input:checked+span),\nhtml.pc-night :is(.pc-modal-backdrop,.pc-sheet-backdrop) .pc-btn.dark{\n  background:var(--pc-strong-bg,var(--pc-gold))!important;color:var(--pc-strong-fg,#141413)!important;border-color:transparent!important;\n}\nhtml.pc-night #pc-root .pc-nav-ind{background:var(--pc-strong-bg,var(--pc-gold))!important}\nhtml.pc-night #pc-root .pc-nav .pc-pill.on{background:transparent!important;color:var(--pc-strong-fg,#141413)!important;border-color:var(--pc-strong-bg,var(--pc-gold))!important}\nhtml.pc-night #pc-root .pc-switch input:not(:checked)+span{background:#3d3d3a!important}\nhtml.pc-night #pc-root .pc-switch input:checked+span::after{background:var(--pc-strong-fg,#141413)!important}\nhtml.pc-night #pc-stub,html.pc-night #pc-chip{background:var(--pc-paper)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root .pc-pagetitle{color:var(--pc-ink)!important;text-shadow:none!important}\nhtml.pc-night #pc-root .pc-dim,html.pc-night #pc-root .pc-hint,html.pc-night #pc-root small{color:var(--pc-ink-soft)!important}\n";
     DOC.head.appendChild(style);
     cleanups.push(() => style.remove());
