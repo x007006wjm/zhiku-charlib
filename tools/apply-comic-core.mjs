@@ -23,8 +23,12 @@ const COMIC_CSS = `
 .pc-cbook-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.12);font-size:13.5px}
 .pc-cbook-top button{padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;font-size:12.5px;cursor:pointer}
 .pc-cbook-stage{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px}
-.pc-cbook-foot{display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 14px;border-top:1px solid rgba(255,255,255,.12)}
-.pc-cbook-foot button{padding:6px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:13px;cursor:pointer}
+.pc-cbook-spread{display:flex;align-items:center;justify-content:center;gap:6px;transform-origin:center center;transition:transform .16s ease}
+.pc-cbook-spread .pc-comic-page img{max-height:76vh;max-width:46vw}
+.pc-cbook-single{display:flex;align-items:center;justify-content:center;transform-origin:center center;transition:transform .16s ease}
+.pc-cbook-foot{display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 14px;border-top:1px solid rgba(255,255,255,.12);flex-wrap:wrap}
+.pc-cbook-foot button{padding:6px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:13px;cursor:pointer}
+.pc-cbook-foot button:disabled{opacity:.4;cursor:default}
 .pc-cbook-toc{max-width:560px;width:100%;max-height:76vh;overflow:auto;display:flex;flex-direction:column;gap:8px}
 .pc-cbook-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.08)}
 .pc-comic-work textarea{min-height:220px}
@@ -177,7 +181,7 @@ function viewComic(d) {
 }
 
 const comicBusyFloors = new Set();
-async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = false } = {}) {
+async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = false, resumeOnly = false } = {}) {
     const c = ctx(), msg = c?.chat?.[mesId];
     if (!msg || msg.is_system) { toastr.warning('这一楼不能画成漫画', '漫画'); return; }
     if (!N.isReady()) { toastr.warning('先到设置里填 NovelAI key', '漫画'); return; }
@@ -185,10 +189,11 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
     const d = getData(), co = comicOpts(d);
     const markerCfg = __mod_marker.settings?.() || {};
     comicBusyFloors.add(mesId);
-    renderFloorComic(mesId, onlyPageIdx != null ? \`准备重画第 \${onlyPageIdx + 1} 页…\` : '改编分镜中…');
+    renderFloorComic(mesId, onlyPageIdx != null ? \`准备重画第 \${onlyPageIdx + 1} 页…\` : resumeOnly ? '继续绘制未完成页…' : '改编分镜中…');
     try {
         let store = msg.extra?.zhikuComic;
-        if (onlyPageIdx == null || !store?.pages?.[onlyPageIdx]) {
+        const needAdapt = !resumeOnly && (onlyPageIdx == null ? (forceReadapt || !store?.pages?.length) : !store?.pages?.[onlyPageIdx]);
+        if (needAdapt) {
             let pages = [];
             const nativeBlocks = !forceReadapt ? extractComicBlocks(msg.mes) : [];
             if (nativeBlocks.length) {
@@ -223,23 +228,32 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
                 toastr.info('正在让 AI 改编漫画台分镜…', '智库 · 漫画', { timeOut: 3000 });
                 const want = Number(co.pages) || 5;
                 const raw = await T.askLLM(system, user, { maxTokens: Math.min(12000, 2600 + 1600 * want), temperature: 0.45 });
+                // 先通过完整格式与逐页校验，失败直接抛错，绝不覆盖旧漫画页
                 pages = parseComicAdaptOutput(raw);
             }
-            if (!pages.length) throw new Error('未能解析出有效的漫画页，请重试');
+            if (!pages.length) throw new Error('未能解析出有效的漫画页，已保留原有漫画，请重试');
             msg.extra ||= {};
             store = msg.extra.zhikuComic = {
-                pages: pages.map(p => ({ ...p, url: '', monochrome: co.monochrome })),
+                pages: pages.map(p => ({ ...p, url: '', error: '', monochrome: co.monochrome })),
                 collapsed: false,
                 hideText: false,
                 at: Date.now(),
             };
             await c.saveChat();
         }
+        if (!store?.pages?.length) throw new Error('这一楼还没有漫画分镜');
         const style = resolveComicStyle(d, co);
         const [defW, defH] = String(co.size || '832x1216').split('x').map(Number);
         const { aqt } = E.extras();
         const splitOk = !!C.canSplit?.();
-        const indices = onlyPageIdx != null ? [onlyPageIdx] : store.pages.map((_, i) => i);
+        const indices = onlyPageIdx != null
+            ? [onlyPageIdx]
+            : store.pages.map((p, i) => (resumeOnly && p.url ? -1 : i)).filter(i => i >= 0);
+        if (!indices.length) {
+            toastr.info('这一楼的所有漫画页都已经画好了', '智库 · 漫画', { timeOut: 1800 });
+            return;
+        }
+        let drawnNow = 0;
         for (const idx of indices) {
             const pg = store.pages[idx];
             if (!pg) continue;
@@ -262,15 +276,23 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
                 canSplit: splitOk,
                 expand: expandOne,
             });
-            const imgData = await E.generateFull(req);
-            const { url } = await __mod_store.uploadImage(imgData, \`comic_\${mesId}_\${idx}_\${Date.now()}\`);
-            pg.url = url;
-            pg.monochrome = mono;
-            pg.sent = { positive: req.positive, negative: req.negative, chars: req.chars, size: \`\${req.width}×\${req.height}\` };
-            await c.saveChat();
-            renderFloorComic(mesId);
+            try {
+                const imgData = await E.generateFull(req);
+                const { url } = await __mod_store.uploadImage(imgData, \`comic_\${mesId}_\${idx}_\${Date.now()}\`);
+                pg.url = url;
+                pg.error = '';
+                pg.monochrome = mono;
+                pg.sent = { positive: req.positive, negative: req.negative, chars: req.chars, size: \`\${req.width}×\${req.height}\` };
+                drawnNow++;
+                await c.saveChat();
+                renderFloorComic(mesId);
+            } catch (pageErr) {
+                pg.error = pageErr?.message || String(pageErr);
+                await c.saveChat();
+                throw new Error(\`第 \${idx + 1} 页绘制失败（\${pg.error}），已暂停剩余页面并保留已画好的页，点「继续画未完成」即可断点续画\`);
+            }
         }
-        toastr.success(\`漫画绘制完成（\${indices.length} 页）\`, '智库 · 漫画', { timeOut: 2500 });
+        toastr.success(\`漫画绘制完成（\${drawnNow} 页）\`, '智库 · 漫画', { timeOut: 2500 });
     } catch (e) {
         toastr.error(e?.message || String(e), '画成漫画失败', { timeOut: 7000 });
         renderFloorComic(mesId, '', e?.message || String(e));
@@ -368,11 +390,13 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
         return;
     }
     const pages = store?.pages || [];
+    const pendingCount = pages.filter(p => !p.url).length;
     const showBubble = co.bubble !== 'off' && !store?.hideText;
     const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
     host.innerHTML = \`<div class="pc-comic-wrap">
       <div class="pc-comic-head"><b>📖 漫画\${pages.length ? \` · \${pages.length} 页\` : ''}\${statusText ? \` · \${esc(statusText)}\` : ''}</b>
         <div class="pc-comic-btns">
+          \${pendingCount && !comicBusyFloors.has(mesId) ? \`<button type="button" data-cm="resume">▶ 继续画未完成（\${pendingCount}）</button>\` : ''}
           <button type="button" data-cm="book">漫画书</button>
           <button type="button" data-cm="toggletext">\${store?.hideText ? '显示对白' : '隐藏对白'}</button>
           <button type="button" data-cm="readapt" \${comicBusyFloors.has(mesId) ? 'disabled' : ''}>重编这楼</button>
@@ -383,7 +407,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
       \${errorText ? \`<div class="pc-comic-err" style="margin-bottom:8px">\${esc(errorText)}</div>\` : ''}
       <div class="pc-comic-pages">\${pages.map((pg, i) => \`<div class="pc-comic-page" data-cpg="\${i}">
         \${pg.url ? \`<img src="\${esc(pg.url)}" loading="lazy" alt="第 \${i + 1} 页">\${renderComicBubblesHtml(pg, { esc, fontSize: fs, vertical: !!(pg.monochrome ?? co.monochrome), show: showBubble })}\`
-            : \`<div style="padding:36px 24px;color:#ccc;font-size:13px">第 \${i + 1} 页等待绘制…</div>\`}
+            : \`<div style="padding:28px 20px;color:#ccc;font-size:13px;line-height:1.6;text-align:center">第 \${i + 1} 页\${pg.error ? '绘制失败：' + esc(pg.error) : '等待绘制…'}<div style="margin-top:8px"><button type="button" data-cm="redraw" data-pi="\${i}" style="padding:4px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.12);color:#fff;cursor:pointer;font-size:12px">\${pg.error ? '重试这一页' : '绘制这一页'}</button></div></div>\`}
         <div class="pc-comic-bar" hidden>
           <button type="button" data-cm="redraw" data-pi="\${i}">重画这页</button>
           <button type="button" data-cm="editpg" data-pi="\${i}">分镜 / 实际发送</button>
@@ -397,6 +421,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
             ev.stopPropagation();
             const act = btn.dataset.cm, pi = Number(btn.dataset.pi);
             if (act === 'book') openComicBook(mesId);
+            else if (act === 'resume') void adaptFloorToComic(mesId, { resumeOnly: true });
             else if (act === 'toggletext' && store) { store.hideText = !store.hideText; await ctx().saveChat(); renderFloorComic(mesId); }
             else if (act === 'collapse' && store) { store.collapsed = true; await ctx().saveChat(); renderFloorComic(mesId); }
             else if (act === 'readapt') { if (await confirmBox('重新让 AI 改编并绘制这一楼的漫画？')) void adaptFloorToComic(mesId, { forceReadapt: true }); }
@@ -419,7 +444,7 @@ function openComicBook(startFloor = null) {
     const chat = ctx()?.chat || [];
     const co = comicOpts();
     const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
-    let showToc = false, hideText = false;
+    let showToc = false, hideText = false, spreadMode = false, zoomScale = 1;
     const collect = () => {
         const list = [];
         chat.forEach((m, fid) => {
@@ -436,33 +461,93 @@ function openComicBook(startFloor = null) {
     const el = DOC.createElement('div');
     el.id = 'pc-cbook';
     el.className = 'pc-cbook';
+    const step = () => (spreadMode ? 2 : 1);
+    const loadImg = url => new Promise((res, rej) => {
+        const im = new Image();
+        im.crossOrigin = 'anonymous';
+        im.onload = () => res(im);
+        im.onerror = () => rej(new Error('图片加载失败'));
+        im.src = url;
+    });
+    const downloadNow = async () => {
+        const aItem = items[cur];
+        if (!aItem) return;
+        const bItem = spreadMode ? items[cur + 1] : null;
+        try {
+            if (!bItem) {
+                const a = DOC.createElement('a');
+                a.href = aItem.pg.url;
+                a.download = \`漫画_第\${aItem.fid + 1}楼_P\${aItem.pidx + 1}.png\`;
+                DOC.body.appendChild(a); a.click(); a.remove();
+                return;
+            }
+            const [leftIm, rightIm] = await Promise.all([loadImg(aItem.pg.url), loadImg(bItem.pg.url)]);
+            const gap = 8;
+            const h = Math.max(leftIm.naturalHeight || 1216, rightIm.naturalHeight || 1216);
+            const lw = Math.round((leftIm.naturalWidth || 832) * (h / (leftIm.naturalHeight || 1216)));
+            const rw = Math.round((rightIm.naturalWidth || 832) * (h / (rightIm.naturalHeight || 1216)));
+            const canvas = DOC.createElement('canvas');
+            canvas.width = lw + rw + gap;
+            canvas.height = h;
+            const g = canvas.getContext('2d');
+            g.fillStyle = '#141210';
+            g.fillRect(0, 0, canvas.width, canvas.height);
+            g.drawImage(leftIm, 0, 0, lw, h);
+            g.drawImage(rightIm, lw + gap, 0, rw, h);
+            const a = DOC.createElement('a');
+            a.href = canvas.toDataURL('image/png');
+            a.download = \`漫画双页_\${cur + 1}-\${cur + 2}.png\`;
+            DOC.body.appendChild(a); a.click(); a.remove();
+            toastr.success('双页拼图已开始下载', '智库 · 漫画', { timeOut: 1800 });
+        } catch (err) {
+            toastr.error(err?.message || '下载失败', '智库 · 漫画');
+        }
+    };
+    const renderPageCard = item => \`<div class="pc-comic-page" style="max-height:80vh"><img src="\${esc(item.pg.url)}" style="max-height:78vh">\${renderComicBubblesHtml(item.pg, { esc, fontSize: fs, vertical: !!(item.pg.monochrome ?? co.monochrome), show: co.bubble !== 'off' && !hideText })}</div>\`;
     const draw = () => {
         items = collect();
         if (cur >= items.length) cur = Math.max(0, items.length - 1);
+        if (spreadMode && cur % 2 === 1 && cur > 0) cur--;
         const now = items[cur];
+        const next = spreadMode ? items[cur + 1] : null;
+        const pageLabel = now && !showToc
+            ? (next ? \` · 第 \${cur + 1}–\${cur + 2} / \${items.length} 页（双页）\` : \` · 第 \${now.fid + 1} 楼 P\${now.pidx + 1}（\${cur + 1}/\${items.length}）\`)
+            : '';
         el.innerHTML = \`
           <div class="pc-cbook-top">
-            <b>📖 漫画书\${now && !showToc ? \` · 第 \${now.fid + 1} 楼 P\${now.pidx + 1}（\${cur + 1}/\${items.length}）\` : ''}</b>
-            <div style="display:flex;gap:6px">
+            <b>📖 漫画书\${pageLabel}</b>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button type="button" data-cb="toc">\${showToc ? '回正文' : '目录'}</button>
-              \${!showToc && now ? \`<button type="button" data-cb="text">\${hideText ? '显对白' : '藏对白'}</button><button type="button" data-cb="zoom">放大</button>\` : ''}
+              \${!showToc && now ? \`<button type="button" data-cb="spread">\${spreadMode ? '单页' : '双页摊开'}</button><button type="button" data-cb="text">\${hideText ? '显对白' : '藏对白'}</button><button type="button" data-cb="dl">\${next ? '下载双页' : '下载'}</button><button type="button" data-cb="zoom">全屏看</button>\` : ''}
               <button type="button" data-cb="close">关闭</button>
             </div>
           </div>
           <div class="pc-cbook-stage">
             \${showToc ? \`<div class="pc-cbook-toc">\${chat.map((m, fid) => {
                 if (!m || m.is_system || m.is_user) return '';
-                const cnt = m.extra?.zhikuComic?.pages?.filter(p => p.url).length || 0;
+                const allPg = m.extra?.zhikuComic?.pages || [];
+                const cnt = allPg.filter(p => p.url).length;
+                const todo = allPg.length - cnt;
                 const snippet = extractComicStory(m.mes || '').slice(0, 38);
                 return \`<div class="pc-cbook-row">
                   <div style="min-width:0;flex:1"><b>第 \${fid + 1} 楼 · \${esc(m.name || '')}</b><div style="font-size:12px;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">\${esc(snippet)}</div></div>
-                  \${cnt ? \`<button type="button" data-cb="jump" data-fid="\${fid}">翻看（\${cnt} 页）</button>\` : \`<button type="button" data-cb="drawfloor" data-fid="\${fid}">画成漫画</button>\`}
+                  <div style="display:flex;gap:6px">
+                    \${cnt ? \`<button type="button" data-cb="jump" data-fid="\${fid}">翻看（\${cnt} 页）</button>\` : ''}
+                    \${todo > 0 ? \`<button type="button" data-cb="resumefloor" data-fid="\${fid}">续画（\${todo}）</button>\` : (!cnt ? \`<button type="button" data-cb="drawfloor" data-fid="\${fid}">画成漫画</button>\` : '')}
+                  </div>
                 </div>\`;
             }).join('') || '<div style="opacity:.7">当前聊天还没有角色回复</div>'}</div>\`
-            : now ? \`<div class="pc-comic-page" style="max-height:80vh"><img src="\${esc(now.pg.url)}" style="max-height:78vh">\${renderComicBubblesHtml(now.pg, { esc, fontSize: fs, vertical: !!(now.pg.monochrome ?? co.monochrome), show: co.bubble !== 'off' && !hideText })}</div>\`
+            : now ? (spreadMode && next
+                ? \`<div class="pc-cbook-spread" style="transform:scale(\${zoomScale})">\${renderPageCard(now)}\${renderPageCard(next)}</div>\`
+                : \`<div class="pc-cbook-single" style="transform:scale(\${zoomScale})">\${renderPageCard(now)}</div>\`)
             : '<div style="opacity:.7">还没有画好的漫画页，点右上角「目录」挑一楼来画吧。</div>'}
           </div>
-          \${!showToc && items.length > 1 ? \`<div class="pc-cbook-foot"><button type="button" data-cb="prev" \${cur <= 0 ? 'disabled' : ''}>‹ 上一页</button><span>\${cur + 1} / \${items.length}</span><button type="button" data-cb="next" \${cur >= items.length - 1 ? 'disabled' : ''}>下一页 ›</button></div>\` : ''}\`;
+          \${!showToc && now ? \`<div class="pc-cbook-foot">
+            \${items.length > 1 ? \`<button type="button" data-cb="prev" \${cur <= 0 ? 'disabled' : ''}>‹ 上一\${spreadMode ? '摊' : '页'}</button><span>\${next ? \`\${cur + 1}–\${cur + 2}\` : cur + 1} / \${items.length}</span><button type="button" data-cb="next" \${cur + step() >= items.length ? 'disabled' : ''}>下一\${spreadMode ? '摊' : '页'} ›</button>\` : ''}
+            <button type="button" data-cb="zout" \${zoomScale <= 0.5 ? 'disabled' : ''}>−</button>
+            <button type="button" data-cb="zreset">\${Math.round(zoomScale * 100)}%</button>
+            <button type="button" data-cb="zin" \${zoomScale >= 2.5 ? 'disabled' : ''}>＋</button>
+          </div>\` : ''}\`;
     };
     el.addEventListener('click', ev => {
         const b = ev.target.closest('[data-cb]');
@@ -471,19 +556,24 @@ function openComicBook(startFloor = null) {
         if (act === 'close') { el.remove(); return; }
         if (act === 'toc') { showToc = !showToc; draw(); return; }
         if (act === 'text') { hideText = !hideText; draw(); return; }
-        if (act === 'prev' && cur > 0) { cur--; draw(); return; }
-        if (act === 'next' && cur < items.length - 1) { cur++; draw(); return; }
+        if (act === 'spread') { spreadMode = !spreadMode; zoomScale = 1; draw(); return; }
+        if (act === 'zin') { zoomScale = Math.min(2.5, Math.round((zoomScale + 0.25) * 100) / 100); draw(); return; }
+        if (act === 'zout') { zoomScale = Math.max(0.5, Math.round((zoomScale - 0.25) * 100) / 100); draw(); return; }
+        if (act === 'zreset') { zoomScale = 1; draw(); return; }
+        if (act === 'dl') { void downloadNow(); return; }
+        if (act === 'prev' && cur > 0) { cur = Math.max(0, cur - step()); zoomScale = 1; draw(); return; }
+        if (act === 'next' && cur + step() < items.length) { cur = Math.min(items.length - 1, cur + step()); zoomScale = 1; draw(); return; }
         if (act === 'zoom' && items[cur]) { openViewer(items[cur].pg.url, items.map(x => x.pg.url)); return; }
         if (act === 'jump') {
             const fid = Number(b.dataset.fid);
             const idx = items.findIndex(x => x.fid === fid);
             if (idx >= 0) cur = idx;
-            showToc = false; draw(); return;
+            showToc = false; zoomScale = 1; draw(); return;
         }
-        if (act === 'drawfloor') {
+        if (act === 'drawfloor' || act === 'resumefloor') {
             const fid = Number(b.dataset.fid);
             el.remove();
-            void adaptFloorToComic(fid);
+            void adaptFloorToComic(fid, { resumeOnly: act === 'resumefloor' });
         }
     });
     pcMount(el);

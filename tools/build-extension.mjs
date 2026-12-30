@@ -8,10 +8,11 @@ import {applyStorageHardening} from './apply-storage-hardening.mjs';
 import {applyCharWardrobeV2} from './apply-char-wardrobe-v2.mjs';
 import {applyComicCore} from './apply-comic-core.mjs';
 import {applyDanbooruSample} from './apply-danbooru-sample.mjs';
+import {applyV109Upgrades} from './apply-v109-upgrades.mjs';
 import {fileURLToPath} from 'node:url';
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 const dir='.';
-const VERSION='1.0.8';
+const VERSION='1.0.9';
 let s=applyMarkers(JSON.parse(fs.readFileSync('zhiku.script.json','utf8')).content);
 function patch(a,b){assert.equal(s.split(a).length,2,a.slice(0,80));s=s.replace(a,()=>b);}
 patch("globalThis.__PC_VERSION = '0.6.3';", `globalThis.__PC_VERSION = '${VERSION}';`);
@@ -210,7 +211,8 @@ s=applyUxFixes(s);
     const charEnhanceHelper = fs.readFileSync('src/char-enhance.js', 'utf8').replace(/^export\s+/gm, '');
     const comicCoreHelper = fs.readFileSync('src/comic-core.js', 'utf8').replace(/^export\s+/gm, '');
     const danbooruSampleHelper = fs.readFileSync('src/danbooru-sample.js', 'utf8').replace(/^export\s+/gm, '');
-    s = danbooruSampleHelper + '\n' + comicCoreHelper + '\n' + charEnhanceHelper + '\n' + histStoreHelper + '\n' + libMergeHelper + '\n' + ticketParamsHelper + '\n' + streamFinalHelper + '\n' + quotaHelper + '\n' + prHelper + '\n' + weightHelper + '\n' + ucpHelper + '\n' + s;
+    const v109Helper = fs.readFileSync('src/v109-features.js', 'utf8').replace(/^export\s+/gm, '');
+    s = v109Helper + '\n' + danbooruSampleHelper + '\n' + comicCoreHelper + '\n' + charEnhanceHelper + '\n' + histStoreHelper + '\n' + libMergeHelper + '\n' + ticketParamsHelper + '\n' + streamFinalHelper + '\n' + quotaHelper + '\n' + prHelper + '\n' + weightHelper + '\n' + ucpHelper + '\n' + s;
     // 面板顶部剩余额度查询（官方 key / 酒馆 key / 第三方中转站通用）
     patch(`function anlasText(j) {`,
         `async function fetchQuota() {
@@ -785,6 +787,8 @@ s=applyCharWardrobeV2(s);
 s=applyComicCore(s);
 // v1.0.7 例图改为 Danbooru + 插件 AI 随机抽少女角色与构图，移除旧例图提示词设置
 s=applyDanbooruSample(s);
+// v1.0.9 NAI 4.5 角色权重、一键检查更新、日/夜主题配色（Claude 暖纸/深色 + Nature）
+s=applyV109Upgrades(s);
 const prefix=`// Generated from the full script; edit build-extension.mjs and shared-upload.js.
 export function createRuntime() {
 let stopped = false;

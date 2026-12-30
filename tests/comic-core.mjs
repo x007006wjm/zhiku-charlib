@@ -13,6 +13,7 @@ import {
     parseComicSectionPage,
     renderComicBubblesHtml,
     stripComicPositiveCounts,
+    validateComicReply,
 } from '../src/comic-core.js';
 
 // 1) 负面词清理：黑白模式去除 monochrome/greyscale/comic/sequence，插件叠字加上 text/speech bubble
@@ -153,5 +154,12 @@ const html = renderComicBubblesHtml(pg, { fontSize: '12px', vertical: true, show
 assert.ok(html.includes('pc-cb2 speech v'));
 assert.ok(html.includes('pc-cb2 thought v'));
 assert.equal(renderComicBubblesHtml(pg, { show: false }), '');
+
+// 9) 重编前严格校验：截断的 <image> 或未闭合标签必须抛错，绝不覆盖旧漫画页
+assert.throws(() => validateComicReply('<comic_plan>第 1 页</comic_plan><image>\n@page\n1girl, comic page'), /未写完|缺少/);
+assert.throws(() => validateComicReply('<image>\n@page\n1girl, comic\n@panel P1\n</image>'), /末尾只有标题/);
+const fullWidthOk = validateComicReply('＜image＞\n＠page 1girl, comic page, 1 panel\n＠panel P1: wide shot, cafe\n＜/image＞');
+assert.equal(fullWidthOk.validated, true);
+assert.equal(parseComicAdaptOutput(fullWidthOk.text).length, 1);
 
 console.log('comic-core tests passed');

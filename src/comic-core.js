@@ -289,25 +289,76 @@ export function buildComicAdaptRequest(story, { pages = 'auto', panels = '3-4', 
     return { system, user };
 }
 
-/** 解析副 AI 输出：优先解析 <comic_plan> + <image>@page…</image>；兼容旧 JSON 回退 */
+/** 严格校验副 AI 漫画回复：检查标签成对、无截断、逐页可通过解析，防止残缺回复覆盖旧页 */
+export function validateComicReply(rawText, { single = false } = {}) {
+    let t = String(rawText ?? '')
+        .replace(/<(think|thinking|reasoning|analysis)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+        .replace(/(?:&lt;|＜|<)\s*([/／]?)\s*(image|comic_plan)\s*(?:&gt;|＞|>)/gi, (_, slash, name) => '<' + (slash ? '/' : '') + name.toLowerCase() + '>')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .trim();
+    const fail = (n, why) => { throw new Error(`漫画格式错误，第 ${n} 页${why}。已保留原有漫画，请重试。`); };
+    if (!/<\/?image\b/i.test(t)) {
+        const bare = t.replace(/^\s*(?:`{3,}|~{3,})[\w-]*\s*$/gm, '').trim();
+        if (/^[@＠](?:page|position)\b/i.test(bare) && !/<\/?[a-z]/i.test(bare)) {
+            const parts = bare.split(/\n(?=\s*[@＠]page\b)/i);
+            if (/^[@＠]position\b/i.test(parts[0]) && parts.length > 1) parts.splice(0, 2, parts[0] + '\n' + parts[1]);
+            t = parts.map(p => '<image>\n' + p + '\n</image>').join('\n');
+        } else if (/^\{/.test(bare) && /"format"\s*:\s*"nai5-comic"/.test(bare)) {
+            t = '<image>' + bare + '</image>';
+        } else {
+            return { validated: false, text: t };
+        }
+    }
+    let open = false, count = 0, plan = false, waiting = false;
+    for (const m of t.matchAll(/<(\/?)(image|comic_plan)\b[^>]*>/gi)) {
+        const closing = !!m[1];
+        if (m[2].toLowerCase() === 'comic_plan') {
+            if (open || waiting || closing !== plan) fail(count + 1, '的规划标签不配对');
+            plan = !closing;
+            waiting = closing;
+        } else {
+            if (plan || closing !== open) fail(count + 1, open ? '缺少 </image>' : '缺少 <image>');
+            open = !closing;
+            waiting = false;
+            if (closing) count++;
+        }
+    }
+    if (open || plan || waiting) fail(count + 1, '的分镜未写完（疑似被截断）');
+    if (count === 0) fail(1, '没有有效的 <image> 块');
+    if (single && count > 1) fail(1, '重写返回了多页');
+    let index = 0;
+    const normalized = t.replace(COMIC_BLOCK_RE, (_, body) => {
+        index++;
+        let inner = String(body || '').trim();
+        if (!inner.startsWith('{')) {
+            inner = inner
+                .replace(/^[@＠]page[ \t]+([^\n]+)$/gim, '@page\n$1')
+                .replace(/^[@＠](panel|character)[ \t]+([\w-]+)[ \t]*[:：][ \t]*(.+)$/gim, '@$1 $2\n$3')
+                .replace(/^＠/gm, '@');
+            const tail = inner.slice(inner.lastIndexOf('\n@') + 1);
+            if (/^@(?:panel|character)\b[^\n]*\n?\s*$/i.test(tail)) fail(index, '末尾只有标题没有画面内容');
+        }
+        const parsed = parseComicSectionPage(inner);
+        if (!parsed.ok) fail(index, '：' + parsed.reason);
+        return '<image>\n' + inner + '\n</image>';
+    });
+    return { validated: true, text: normalized };
+}
+
+/** 解析副 AI 输出：先做严格格式校验（残缺/截断直接抛错不覆盖旧页），兼容旧 JSON 回退 */
 export function parseComicAdaptOutput(rawText) {
-    const t = String(rawText || '').replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '');
-    const blocks = extractComicBlocks(t);
-    const out = [];
-    for (const b of blocks) {
-        const parsed = parseComicSectionPage(b.inner, { plan: b.plan, id: `pg_${out.length + 1}` });
-        if (parsed.ok) out.push(parsed);
+    const check = validateComicReply(rawText);
+    const t = check.text;
+    if (check.validated) {
+        const blocks = extractComicBlocks(t);
+        const out = [];
+        for (const b of blocks) {
+            const parsed = parseComicSectionPage(b.inner, { plan: b.plan, id: `pg_${out.length + 1}` });
+            if (parsed.ok) out.push(parsed);
+        }
+        if (out.length) return out;
     }
-    if (out.length) return out;
-    // 兜底 1：模型漏写了 <image> 包裹但直接写了 @page ...
-    const rawPageSplit = t.split(/(?=^[ \t]*@(?:position|page)\b)/im).map(x => x.trim()).filter(x => /^@(?:position|page)\b/i.test(x));
-    for (const chunk of rawPageSplit) {
-        const cleaned = chunk.replace(/```[a-z]*\s*/gi, '').replace(/```/g, '').trim();
-        const parsed = parseComicSectionPage(cleaned, { id: `pg_${out.length + 1}` });
-        if (parsed.ok) out.push(parsed);
-    }
-    if (out.length) return out;
-    // 兜底 2：兼容输出 JSON 的小模型（且把 panels[].visual 全部拼入，绝不丢格）
+    // 兜底：兼容未输出 <image> 而是吐出 JSON 的小模型（且把 panels[].visual 全部拼入，绝不丢格）
     const a = t.indexOf('{'), b = t.lastIndexOf('}');
     if (a >= 0 && b > a) {
         try {
@@ -315,7 +366,7 @@ export function parseComicAdaptOutput(rawText) {
             if (jsonPages.length) return jsonPages;
         } catch {}
     }
-    throw new Error('AI 没有按漫画分段格式输出（缺少 <image>@page …</image>），请重试或换一个更听话的 AI 模型');
+    throw new Error('AI 没有按漫画分段格式输出（缺少 <image>@page …</image>），已保留原有漫画，请重试或换一个更听话的 AI 模型');
 }
 
 /** 单句对白类型判定：说话 / 心里话 / 拟声 / 旁白 */

@@ -16,16 +16,54 @@ function checkHost() {
     return c;
 }
 
+// 识别当前加载的扩展目录名（即便用户重命名安装目录也准确），调用酒馆原生接口拉取最新代码并比对版本号
+async function updateZhiku() {
+    const url = new URL(import.meta.url);
+    const match = url.pathname.match(/\/scripts\/extensions\/third-party\/([^/]+)\/index\.js$/);
+    const extensionName = match && decodeURIComponent(match[1]);
+    if (!extensionName || /[/\\]/.test(extensionName) || url.origin !== location.origin) {
+        throw new Error('未识别安装目录，请在酒馆「扩展 → 管理扩展」中更新。');
+    }
+    const { extensionTypes } = await import('../../../extensions.js');
+    const type = extensionTypes?.['third-party/' + extensionName];
+    if (!['local', 'global'].includes(type)) {
+        throw new Error('未识别安装范围，请在酒馆「扩展 → 管理扩展」中更新。');
+    }
+    const response = await fetch('/api/extensions/update', {
+        method: 'POST',
+        headers: checkHost().getRequestHeaders(),
+        signal: AbortSignal.timeout(60000),
+        body: JSON.stringify({ extensionName, global: type === 'global' }),
+    });
+    if (!response.ok) {
+        if (response.status === 403) throw new Error('没有更新权限，请联系酒馆管理员。');
+        if (response.status === 404) throw new Error('未找到扩展目录，请检查酒馆安装。');
+        throw new Error('更新失败，请检查网络/代理和 Git 安装；手动解压安装的版本需手动覆盖更新。');
+    }
+    const data = await response.json();
+    if (typeof data.isUpToDate !== 'boolean') throw new Error('酒馆没有返回更新结果。');
+    let nextVersion = '';
+    try {
+        const manifest = await fetch(new URL('manifest.json', url), { cache: 'no-store', signal: AbortSignal.timeout(30000) });
+        if (manifest.ok) {
+            const j = await manifest.json();
+            nextVersion = String(j?.version || '');
+        }
+    } catch { /* 版本号拉不到也按 isUpToDate 判断 */ }
+    const updated = !data.isUpToDate || (!!nextVersion && !!globalThis.__PC_VERSION && nextVersion !== globalThis.__PC_VERSION);
+    return { updated, version: nextVersion || String(globalThis.__PC_VERSION || '') };
+}
+
 async function startExtension() {
     if (!enabled || runtime) return;
     if (pending) return pending;
     pending = (async () => {
         checkHost();
-        const { createRuntime } = await import('./runtime.js?v=1.0.8');
+        const { createRuntime } = await import('./runtime.js?v=1.0.9');
         if (!enabled) return;
         const candidate = createRuntime();
         try {
-            await candidate.start();
+            await candidate.start(updateZhiku);
             if (!enabled) await candidate.stop();
             else runtime = candidate;
         } catch (error) { await candidate.stop(); throw error; }

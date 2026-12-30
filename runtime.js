@@ -8,6 +8,104 @@ function setTimeout(fn, delay, ...args) {
     timers.add(id); return id;
 }
 function clearTimeout(id) { window.clearTimeout(id); timers.delete(id); }
+// v1.0.9 特性纯逻辑模块：NAI 4.5 聊天角色权重缩放（含小数直输校验）与日/夜主题配色定义。
+
+const ROLE_WEIGHT_SKIP_RE = /^(?:\d+\+?(?:girls?|boys?|others?)|girl|boy|other|solo|adult|mature female|mature male|male focus|female focus|multiple (?:girls|boys))$/i;
+
+/** 规范化聊天角色权重：允许 0.50 ~ 2.00（支持两位小数），非法值回退 1。 */
+function parseChatRoleScale(raw) {
+    if (raw === '' || raw === null || raw === undefined) return 1;
+    const n = Number(String(raw).trim());
+    if (!Number.isFinite(n)) return 1;
+    const clamped = Math.max(0.5, Math.min(2, n));
+    return Math.round(clamped * 100) / 100;
+}
+
+/** 格式化显示权重（保留 1~2 位小数，如 1.0 / 1.15）。 */
+function formatChatRoleScale(raw) {
+    const n = parseChatRoleScale(raw);
+    const s = n.toFixed(2).replace(/0$/, '');
+    return s;
+}
+
+/** 仅在 NAI 4.5 且非酒馆通道时启用角色档案词缩放。 */
+function isNai45CharWeightModel(settings) {
+    const model = String(settings?.novelaimode || '');
+    const mode = String(settings?.naiMode || 'key');
+    return /^nai-diffusion-4-5/.test(model) && mode !== 'tavern';
+}
+
+function fmtRoleWeightNumber(n) {
+    return Number(n.toFixed(2)).toString();
+}
+
+/**
+ * 将角色档案词按倍率缩放（跳过人数/性别词，保留已有 N::...:: 权重的乘法合成，自动防尾数贴 ::）。
+ * 依赖全局或传入的 tokenize 函数；未传时按逗号拆分做轻量解析。
+ */
+function scaleCharacterTags(tags, scale, tokenizeFn = null) {
+    const s = parseChatRoleScale(scale);
+    const text = String(tags || '').trim();
+    if (!text || Math.abs(s - 1) < 0.001) return text;
+    const tokens = typeof tokenizeFn === 'function'
+        ? tokenizeFn(text)
+        : text.split(',').map(part => {
+            const raw = part.trim();
+            if (!raw) return null;
+            const m = /^(-?\d+(?:\.\d+)?)::([\s\S]+?)::$/.exec(raw);
+            return m ? { text: m[2].trim(), weight: Number(m[1]) || 1 } : { text: raw, weight: 1 };
+        }).filter(Boolean);
+
+    return tokens.map(t => {
+        const body = String(t?.text || '').trim();
+        if (!body) return '';
+        const baseW = Number.isFinite(Number(t?.weight)) ? Number(t.weight) : 1;
+        if (ROLE_WEIGHT_SKIP_RE.test(body)) {
+            if (Math.abs(baseW - 1) < 0.001) return body;
+            const bw = fmtRoleWeightNumber(baseW);
+            return `${bw}::${body}${/[0-9.]$/.test(body) ? ' ' : ''}::`;
+        }
+        const nextW = Math.round(baseW * s * 100) / 100;
+        if (Math.abs(nextW - 1) < 0.001) return body;
+        const wStr = fmtRoleWeightNumber(nextW);
+        return `${wStr}::${body}${/[0-9.]$/.test(body) ? ' ' : ''}::`;
+    }).filter(Boolean).join(', ');
+}
+
+const ZHIKU_DAY_THEMES = {
+    paper: { id: 'paper', name: '经典纸页', swatchBg: '#f4efe4', swatchAccent: '#3a2a22' },
+    claude: { id: 'claude', name: 'Claude 暖纸', swatchBg: '#faf9f5', swatchAccent: '#a84c32' },
+};
+
+const ZHIKU_NIGHT_THEMES = {
+    claude: {
+        id: 'claude', name: 'Claude 深色',
+        mist: '#141413', paper: '#1a1918', paper2: '#262624', user: '#1f1e1d',
+        ink: '#faf9f5', soft: '#b0aea5', gold: '#d97757', dash: '#3d3d3a', danger: '#efa099',
+        strongBg: '#faf9f5', strongFg: '#141413',
+    },
+    nature: {
+        id: 'nature', name: 'Nature 暗绿',
+        mist: '#191f1e', paper: '#232b29', paper2: '#323e39', user: '#2c3632',
+        ink: '#edf1e8', soft: '#becbbd', gold: '#b1d2b2', dash: 'rgba(237,241,232,.18)', danger: '#efa099',
+        strongBg: '#b1d2b2', strongFg: '#17291c',
+    },
+    mono: {
+        id: 'mono', name: '曜石极简',
+        mist: '#141518', paper: '#1d1f24', paper2: '#282b32', user: '#23262c',
+        ink: '#f0f1f4', soft: '#a6acb8', gold: '#d4a359', dash: 'rgba(240,241,244,.18)', danger: '#f09a93',
+        strongBg: '#f0f1f4', strongFg: '#141518',
+    },
+};
+
+function resolveThemeClasses(options = {}, hostIsDark = false) {
+    const mode = ['auto', 'day', 'night'].includes(options.nightMode) ? options.nightMode : 'auto';
+    const dark = mode === 'night' || (mode === 'auto' && !!hostIsDark);
+    const nightTheme = Object.hasOwn(ZHIKU_NIGHT_THEMES, options.nightTheme) ? options.nightTheme : 'claude';
+    const dayTheme = Object.hasOwn(ZHIKU_DAY_THEMES, options.dayTheme) ? options.dayTheme : 'paper';
+    return { mode, dark, nightTheme, dayTheme };
+}
+
 // 例图随机抽签纯逻辑模块：从 Danbooru（备用 AIBooru / 内置精选池）拉取热门少女角色与构图灵感，
 // 交由插件 AI 模型组合成干净的 NovelAI Danbooru 标签；负面词在画师串填入专属负面时直接替换主预设。
 
@@ -698,25 +796,76 @@ function buildComicAdaptRequest(story, { pages = 'auto', panels = '3-4', cast = 
     return { system, user };
 }
 
-/** 解析副 AI 输出：优先解析 <comic_plan> + <image>@page…</image>；兼容旧 JSON 回退 */
+/** 严格校验副 AI 漫画回复：检查标签成对、无截断、逐页可通过解析，防止残缺回复覆盖旧页 */
+function validateComicReply(rawText, { single = false } = {}) {
+    let t = String(rawText ?? '')
+        .replace(/<(think|thinking|reasoning|analysis)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+        .replace(/(?:&lt;|＜|<)\s*([/／]?)\s*(image|comic_plan)\s*(?:&gt;|＞|>)/gi, (_, slash, name) => '<' + (slash ? '/' : '') + name.toLowerCase() + '>')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .trim();
+    const fail = (n, why) => { throw new Error(`漫画格式错误，第 ${n} 页${why}。已保留原有漫画，请重试。`); };
+    if (!/<\/?image\b/i.test(t)) {
+        const bare = t.replace(/^\s*(?:`{3,}|~{3,})[\w-]*\s*$/gm, '').trim();
+        if (/^[@＠](?:page|position)\b/i.test(bare) && !/<\/?[a-z]/i.test(bare)) {
+            const parts = bare.split(/\n(?=\s*[@＠]page\b)/i);
+            if (/^[@＠]position\b/i.test(parts[0]) && parts.length > 1) parts.splice(0, 2, parts[0] + '\n' + parts[1]);
+            t = parts.map(p => '<image>\n' + p + '\n</image>').join('\n');
+        } else if (/^\{/.test(bare) && /"format"\s*:\s*"nai5-comic"/.test(bare)) {
+            t = '<image>' + bare + '</image>';
+        } else {
+            return { validated: false, text: t };
+        }
+    }
+    let open = false, count = 0, plan = false, waiting = false;
+    for (const m of t.matchAll(/<(\/?)(image|comic_plan)\b[^>]*>/gi)) {
+        const closing = !!m[1];
+        if (m[2].toLowerCase() === 'comic_plan') {
+            if (open || waiting || closing !== plan) fail(count + 1, '的规划标签不配对');
+            plan = !closing;
+            waiting = closing;
+        } else {
+            if (plan || closing !== open) fail(count + 1, open ? '缺少 </image>' : '缺少 <image>');
+            open = !closing;
+            waiting = false;
+            if (closing) count++;
+        }
+    }
+    if (open || plan || waiting) fail(count + 1, '的分镜未写完（疑似被截断）');
+    if (count === 0) fail(1, '没有有效的 <image> 块');
+    if (single && count > 1) fail(1, '重写返回了多页');
+    let index = 0;
+    const normalized = t.replace(COMIC_BLOCK_RE, (_, body) => {
+        index++;
+        let inner = String(body || '').trim();
+        if (!inner.startsWith('{')) {
+            inner = inner
+                .replace(/^[@＠]page[ \t]+([^\n]+)$/gim, '@page\n$1')
+                .replace(/^[@＠](panel|character)[ \t]+([\w-]+)[ \t]*[:：][ \t]*(.+)$/gim, '@$1 $2\n$3')
+                .replace(/^＠/gm, '@');
+            const tail = inner.slice(inner.lastIndexOf('\n@') + 1);
+            if (/^@(?:panel|character)\b[^\n]*\n?\s*$/i.test(tail)) fail(index, '末尾只有标题没有画面内容');
+        }
+        const parsed = parseComicSectionPage(inner);
+        if (!parsed.ok) fail(index, '：' + parsed.reason);
+        return '<image>\n' + inner + '\n</image>';
+    });
+    return { validated: true, text: normalized };
+}
+
+/** 解析副 AI 输出：先做严格格式校验（残缺/截断直接抛错不覆盖旧页），兼容旧 JSON 回退 */
 function parseComicAdaptOutput(rawText) {
-    const t = String(rawText || '').replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '');
-    const blocks = extractComicBlocks(t);
-    const out = [];
-    for (const b of blocks) {
-        const parsed = parseComicSectionPage(b.inner, { plan: b.plan, id: `pg_${out.length + 1}` });
-        if (parsed.ok) out.push(parsed);
+    const check = validateComicReply(rawText);
+    const t = check.text;
+    if (check.validated) {
+        const blocks = extractComicBlocks(t);
+        const out = [];
+        for (const b of blocks) {
+            const parsed = parseComicSectionPage(b.inner, { plan: b.plan, id: `pg_${out.length + 1}` });
+            if (parsed.ok) out.push(parsed);
+        }
+        if (out.length) return out;
     }
-    if (out.length) return out;
-    // 兜底 1：模型漏写了 <image> 包裹但直接写了 @page ...
-    const rawPageSplit = t.split(/(?=^[ \t]*@(?:position|page)\b)/im).map(x => x.trim()).filter(x => /^@(?:position|page)\b/i.test(x));
-    for (const chunk of rawPageSplit) {
-        const cleaned = chunk.replace(/```[a-z]*\s*/gi, '').replace(/```/g, '').trim();
-        const parsed = parseComicSectionPage(cleaned, { id: `pg_${out.length + 1}` });
-        if (parsed.ok) out.push(parsed);
-    }
-    if (out.length) return out;
-    // 兜底 2：兼容输出 JSON 的小模型（且把 panels[].visual 全部拼入，绝不丢格）
+    // 兜底：兼容未输出 <image> 而是吐出 JSON 的小模型（且把 panels[].visual 全部拼入，绝不丢格）
     const a = t.indexOf('{'), b = t.lastIndexOf('}');
     if (a >= 0 && b > a) {
         try {
@@ -724,7 +873,7 @@ function parseComicAdaptOutput(rawText) {
             if (jsonPages.length) return jsonPages;
         } catch {}
     }
-    throw new Error('AI 没有按漫画分段格式输出（缺少 <image>@page …</image>），请重试或换一个更听话的 AI 模型');
+    throw new Error('AI 没有按漫画分段格式输出（缺少 <image>@page …</image>），已保留原有漫画，请重试或换一个更听话的 AI 模型');
 }
 
 /** 单句对白类型判定：说话 / 心里话 / 拟声 / 旁白 */
@@ -1612,7 +1761,7 @@ function deleteUcpPreset(presets, id) {
     return normalizeUcpPresets(presets).filter(p => p.id !== target);
 }
 
-// 智库 · 原生扩展版 v1.0.8（二改自从前佬的智绘姬）
+// 智库 · 原生扩展版 v1.0.9（二改自从前佬的智绘姬）
 // 不需要智绘姬，填 NovelAI key 就能用。
 // NovelAI 请求格式参考了智绘姬（作者：从前跟你一样，https://github.com/damoshen123/st-chatu8，AFPL v9）。
 const P = (() => { try { if (window.parent && window.parent !== window && window.parent.document) return window.parent; } catch (e) { /* 跨域 */ } return window; })();
@@ -1630,7 +1779,7 @@ const __shim = {
     get extension_settings() { return __ctx().extensionSettings; },
 };
 
-globalThis.__PC_VERSION = '1.0.8';
+globalThis.__PC_VERSION = '1.0.9';
 
 // ───── model.js ─────
 const __mod_model = (() => {
@@ -5287,6 +5436,14 @@ function canSplit() {
  * 拼出这一张的提示词。
  * scene：AI 写的场景；picks：[{ char, tags, x, y }]
  */
+function chatRoleScale(options = getData().options) {
+    return parseChatRoleScale(options?.chatRoleWeight);
+}
+function applyNai45RoleWeight(tags) {
+    const scale = chatRoleScale();
+    if (scale === 1 || !tags || !isNai45CharWeightModel(N.settings())) return tags;
+    return scaleCharacterTags(tags, scale, M.tokenize);
+}
 function buildChatPrompt(scene, picks) {
     const d = getData();
     const artist = d.active ? M.ticketString(d, d.active) : '';
@@ -5294,14 +5451,14 @@ function buildChatPrompt(scene, picks) {
     const base = M.mergeTags(artist, countTags(chars), scene);
     const chatNeg = [d.active ? M.ticketNeg(d, d.active) : '', d.options.chatNegative || ''].filter(Boolean).join(', ');
     if (!canSplit() || picks.length === 0) {
-        const flat = M.mergeTags(base, ...picks.map(p => [fixedTags(p.char), p.tags].filter(Boolean).join(', ')));
+        const flat = M.mergeTags(base, ...picks.map(p => [applyNai45RoleWeight(fixedTags(p.char)), p.tags].filter(Boolean).join(', ')));
         const { positive, negative } = E.composeStudio({ pos: flat, neg: [chatNeg, ...picks.map(p => p.char.negative)].filter(Boolean).join(', ') });
         return { positive, negative, chars: [] };
     }
     const { positive, negative } = E.composeStudio({ pos: base, neg: chatNeg });
     return {
         positive, negative,
-        chars: picks.map(p => ({ prompt: soloize([fixedTags(p.char), p.tags].filter(Boolean).join(', ')), uc: p.char.negative || '', center: { x: snap(p.x), y: snap(p.y) } })),
+        chars: picks.map(p => ({ prompt: soloize([applyNai45RoleWeight(fixedTags(p.char)), p.tags].filter(Boolean).join(', ')), uc: p.char.negative || '', center: { x: snap(p.x), y: snap(p.y) } })),
     };
 }
 
@@ -5694,13 +5851,16 @@ function markerPlanFor(text, meta = {}) {
         const key = String(name ?? '').trim().toLowerCase();
         const found = chatIndex.get(key) || globalIndex.get(key);
         if (!found) return null;
+        const rawApp = typeof canonLookTags === 'function' ? canonLookTags(found, tagText(found.appearance)) : tagText(found.appearance);
+        const rawOut = found.outfitMode === 'fixed' ? tagText(currentOutfitOf(found)?.tags) : '';
+        const rawNsfw = String(found.nsfwBody || '').trim();
         return {
-            tags: fixedTagsOf(found),
-            appearanceTags: typeof canonLookTags === 'function' ? canonLookTags(found, tagText(found.appearance)) : tagText(found.appearance),
-            outfitTags: found.outfitMode === 'fixed' ? tagText(currentOutfitOf(found)?.tags) : '',
+            tags: applyNai45RoleWeight(fixedTagsOf(found)),
+            appearanceTags: applyNai45RoleWeight(rawApp),
+            outfitTags: applyNai45RoleWeight(rawOut),
             nl: String(found.nl || '').trim(),
             uc: String(found.negative || '').trim(),
-            nsfwBody: String(found.nsfwBody || '').trim(),
+            nsfwBody: applyNai45RoleWeight(rawNsfw),
             charRef: String(found.charRef || ''),
         };
     };
@@ -5744,7 +5904,7 @@ function characterMacroText() {
     });
 }
 
-return { avatarUrl, lookTags, descOfFull, stCards, allChars, mergedChatEntries, expandMarkerPrompt, planMarker, characterMacroText, chatBaseEntries, writeChatBase, chatStateAt, chatLatest, chatLockedNames, applyCharacterBlocks, invalidateCharState, saveChatEntry, deleteChatEntry, chatEntryRollback, promoteChatEntry, copyGlobalToChat, stPersonas, currentPersonaKey, getChar, saveChar, descOf, sideKicks, addSideKick, deleteChar, chatId, currentCast, removeFromCast, setCastOn, tagText, currentOutfit, fixedTags, canSplit, buildChatPrompt, previewCast, generateForMessage, insertImage, parsePairs, freeChars, saveCharacterPost, outfitFromPost, characterPayload, importZhihuijiCharacters, copyLook, wardrobe, findOutfit, giveOutfit, deleteOutfit };
+return { avatarUrl, lookTags, descOfFull, stCards, allChars, mergedChatEntries, expandMarkerPrompt, planMarker, characterMacroText, chatBaseEntries, writeChatBase, chatStateAt, chatLatest, chatLockedNames, applyCharacterBlocks, invalidateCharState, saveChatEntry, deleteChatEntry, chatEntryRollback, promoteChatEntry, copyGlobalToChat, stPersonas, currentPersonaKey, getChar, saveChar, descOf, sideKicks, addSideKick, deleteChar, chatId, currentCast, removeFromCast, setCastOn, tagText, currentOutfit, fixedTags, canSplit, chatRoleScale, buildChatPrompt, previewCast, generateForMessage, insertImage, parsePairs, freeChars, saveCharacterPost, outfitFromPost, characterPayload, importZhihuijiCharacters, copyLook, wardrobe, findOutfit, giveOutfit, deleteOutfit };
 })();
 
 // ───── ui.js ─────
@@ -6402,6 +6562,7 @@ const __mod_marker=createMarkerController({
         },
         upload:__mod_store.uploadImage,notify:(message,level)=>{const t=P.toastr||window.toastr||globalThis.toastr;const lv=level||'info';console.info('[智库 · 标记生图]',lv,message);if(t&&typeof t[lv]==='function'){t[lv](message,'智库 · 标记生图',{timeOut:lv==='error'?6000:3500});}else{const el=DOC.createElement('div');el.textContent='智库 · '+message;el.style.cssText='position:fixed;top:16px;right:16px;z-index:45000;padding:10px 14px;border-radius:8px;background:rgba(20,24,34,.92);color:#fff;font-size:13px;box-shadow:0 4px 16px rgba(0,0,0,.35);pointer-events:none';pcMount(el);setTimeout(()=>el.remove(),3500);}}
     });
+let pcManualUpdate = null;
 const __mod_ui = (() => {
 /**
  * 画师库界面：生图 / 画师库 / 氛围 / 共享 / 设置，切换画师串的抽屉，批量生成例图。
@@ -6811,7 +6972,7 @@ function viewComic(d) {
 }
 
 const comicBusyFloors = new Set();
-async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = false } = {}) {
+async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = false, resumeOnly = false } = {}) {
     const c = ctx(), msg = c?.chat?.[mesId];
     if (!msg || msg.is_system) { toastr.warning('这一楼不能画成漫画', '漫画'); return; }
     if (!N.isReady()) { toastr.warning('先到设置里填 NovelAI key', '漫画'); return; }
@@ -6819,10 +6980,11 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
     const d = getData(), co = comicOpts(d);
     const markerCfg = __mod_marker.settings?.() || {};
     comicBusyFloors.add(mesId);
-    renderFloorComic(mesId, onlyPageIdx != null ? `准备重画第 ${onlyPageIdx + 1} 页…` : '改编分镜中…');
+    renderFloorComic(mesId, onlyPageIdx != null ? `准备重画第 ${onlyPageIdx + 1} 页…` : resumeOnly ? '继续绘制未完成页…' : '改编分镜中…');
     try {
         let store = msg.extra?.zhikuComic;
-        if (onlyPageIdx == null || !store?.pages?.[onlyPageIdx]) {
+        const needAdapt = !resumeOnly && (onlyPageIdx == null ? (forceReadapt || !store?.pages?.length) : !store?.pages?.[onlyPageIdx]);
+        if (needAdapt) {
             let pages = [];
             const nativeBlocks = !forceReadapt ? extractComicBlocks(msg.mes) : [];
             if (nativeBlocks.length) {
@@ -6857,23 +7019,32 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
                 toastr.info('正在让 AI 改编漫画台分镜…', '智库 · 漫画', { timeOut: 3000 });
                 const want = Number(co.pages) || 5;
                 const raw = await T.askLLM(system, user, { maxTokens: Math.min(12000, 2600 + 1600 * want), temperature: 0.45 });
+                // 先通过完整格式与逐页校验，失败直接抛错，绝不覆盖旧漫画页
                 pages = parseComicAdaptOutput(raw);
             }
-            if (!pages.length) throw new Error('未能解析出有效的漫画页，请重试');
+            if (!pages.length) throw new Error('未能解析出有效的漫画页，已保留原有漫画，请重试');
             msg.extra ||= {};
             store = msg.extra.zhikuComic = {
-                pages: pages.map(p => ({ ...p, url: '', monochrome: co.monochrome })),
+                pages: pages.map(p => ({ ...p, url: '', error: '', monochrome: co.monochrome })),
                 collapsed: false,
                 hideText: false,
                 at: Date.now(),
             };
             await c.saveChat();
         }
+        if (!store?.pages?.length) throw new Error('这一楼还没有漫画分镜');
         const style = resolveComicStyle(d, co);
         const [defW, defH] = String(co.size || '832x1216').split('x').map(Number);
         const { aqt } = E.extras();
         const splitOk = !!C.canSplit?.();
-        const indices = onlyPageIdx != null ? [onlyPageIdx] : store.pages.map((_, i) => i);
+        const indices = onlyPageIdx != null
+            ? [onlyPageIdx]
+            : store.pages.map((p, i) => (resumeOnly && p.url ? -1 : i)).filter(i => i >= 0);
+        if (!indices.length) {
+            toastr.info('这一楼的所有漫画页都已经画好了', '智库 · 漫画', { timeOut: 1800 });
+            return;
+        }
+        let drawnNow = 0;
         for (const idx of indices) {
             const pg = store.pages[idx];
             if (!pg) continue;
@@ -6896,15 +7067,23 @@ async function adaptFloorToComic(mesId, { onlyPageIdx = null, forceReadapt = fal
                 canSplit: splitOk,
                 expand: expandOne,
             });
-            const imgData = await E.generateFull(req);
-            const { url } = await __mod_store.uploadImage(imgData, `comic_${mesId}_${idx}_${Date.now()}`);
-            pg.url = url;
-            pg.monochrome = mono;
-            pg.sent = { positive: req.positive, negative: req.negative, chars: req.chars, size: `${req.width}×${req.height}` };
-            await c.saveChat();
-            renderFloorComic(mesId);
+            try {
+                const imgData = await E.generateFull(req);
+                const { url } = await __mod_store.uploadImage(imgData, `comic_${mesId}_${idx}_${Date.now()}`);
+                pg.url = url;
+                pg.error = '';
+                pg.monochrome = mono;
+                pg.sent = { positive: req.positive, negative: req.negative, chars: req.chars, size: `${req.width}×${req.height}` };
+                drawnNow++;
+                await c.saveChat();
+                renderFloorComic(mesId);
+            } catch (pageErr) {
+                pg.error = pageErr?.message || String(pageErr);
+                await c.saveChat();
+                throw new Error(`第 ${idx + 1} 页绘制失败（${pg.error}），已暂停剩余页面并保留已画好的页，点「继续画未完成」即可断点续画`);
+            }
         }
-        toastr.success(`漫画绘制完成（${indices.length} 页）`, '智库 · 漫画', { timeOut: 2500 });
+        toastr.success(`漫画绘制完成（${drawnNow} 页）`, '智库 · 漫画', { timeOut: 2500 });
     } catch (e) {
         toastr.error(e?.message || String(e), '画成漫画失败', { timeOut: 7000 });
         renderFloorComic(mesId, '', e?.message || String(e));
@@ -7002,11 +7181,13 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
         return;
     }
     const pages = store?.pages || [];
+    const pendingCount = pages.filter(p => !p.url).length;
     const showBubble = co.bubble !== 'off' && !store?.hideText;
     const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
     host.innerHTML = `<div class="pc-comic-wrap">
       <div class="pc-comic-head"><b>📖 漫画${pages.length ? ` · ${pages.length} 页` : ''}${statusText ? ` · ${esc(statusText)}` : ''}</b>
         <div class="pc-comic-btns">
+          ${pendingCount && !comicBusyFloors.has(mesId) ? `<button type="button" data-cm="resume">▶ 继续画未完成（${pendingCount}）</button>` : ''}
           <button type="button" data-cm="book">漫画书</button>
           <button type="button" data-cm="toggletext">${store?.hideText ? '显示对白' : '隐藏对白'}</button>
           <button type="button" data-cm="readapt" ${comicBusyFloors.has(mesId) ? 'disabled' : ''}>重编这楼</button>
@@ -7017,7 +7198,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
       ${errorText ? `<div class="pc-comic-err" style="margin-bottom:8px">${esc(errorText)}</div>` : ''}
       <div class="pc-comic-pages">${pages.map((pg, i) => `<div class="pc-comic-page" data-cpg="${i}">
         ${pg.url ? `<img src="${esc(pg.url)}" loading="lazy" alt="第 ${i + 1} 页">${renderComicBubblesHtml(pg, { esc, fontSize: fs, vertical: !!(pg.monochrome ?? co.monochrome), show: showBubble })}`
-            : `<div style="padding:36px 24px;color:#ccc;font-size:13px">第 ${i + 1} 页等待绘制…</div>`}
+            : `<div style="padding:28px 20px;color:#ccc;font-size:13px;line-height:1.6;text-align:center">第 ${i + 1} 页${pg.error ? '绘制失败：' + esc(pg.error) : '等待绘制…'}<div style="margin-top:8px"><button type="button" data-cm="redraw" data-pi="${i}" style="padding:4px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.12);color:#fff;cursor:pointer;font-size:12px">${pg.error ? '重试这一页' : '绘制这一页'}</button></div></div>`}
         <div class="pc-comic-bar" hidden>
           <button type="button" data-cm="redraw" data-pi="${i}">重画这页</button>
           <button type="button" data-cm="editpg" data-pi="${i}">分镜 / 实际发送</button>
@@ -7031,6 +7212,7 @@ function renderFloorComic(mesId, statusText = '', errorText = '') {
             ev.stopPropagation();
             const act = btn.dataset.cm, pi = Number(btn.dataset.pi);
             if (act === 'book') openComicBook(mesId);
+            else if (act === 'resume') void adaptFloorToComic(mesId, { resumeOnly: true });
             else if (act === 'toggletext' && store) { store.hideText = !store.hideText; await ctx().saveChat(); renderFloorComic(mesId); }
             else if (act === 'collapse' && store) { store.collapsed = true; await ctx().saveChat(); renderFloorComic(mesId); }
             else if (act === 'readapt') { if (await confirmBox('重新让 AI 改编并绘制这一楼的漫画？')) void adaptFloorToComic(mesId, { forceReadapt: true }); }
@@ -7053,7 +7235,7 @@ function openComicBook(startFloor = null) {
     const chat = ctx()?.chat || [];
     const co = comicOpts();
     const fs = COMIC_FONT_SIZES[co.fontSize] || '12px';
-    let showToc = false, hideText = false;
+    let showToc = false, hideText = false, spreadMode = false, zoomScale = 1;
     const collect = () => {
         const list = [];
         chat.forEach((m, fid) => {
@@ -7070,33 +7252,93 @@ function openComicBook(startFloor = null) {
     const el = DOC.createElement('div');
     el.id = 'pc-cbook';
     el.className = 'pc-cbook';
+    const step = () => (spreadMode ? 2 : 1);
+    const loadImg = url => new Promise((res, rej) => {
+        const im = new Image();
+        im.crossOrigin = 'anonymous';
+        im.onload = () => res(im);
+        im.onerror = () => rej(new Error('图片加载失败'));
+        im.src = url;
+    });
+    const downloadNow = async () => {
+        const aItem = items[cur];
+        if (!aItem) return;
+        const bItem = spreadMode ? items[cur + 1] : null;
+        try {
+            if (!bItem) {
+                const a = DOC.createElement('a');
+                a.href = aItem.pg.url;
+                a.download = `漫画_第${aItem.fid + 1}楼_P${aItem.pidx + 1}.png`;
+                DOC.body.appendChild(a); a.click(); a.remove();
+                return;
+            }
+            const [leftIm, rightIm] = await Promise.all([loadImg(aItem.pg.url), loadImg(bItem.pg.url)]);
+            const gap = 8;
+            const h = Math.max(leftIm.naturalHeight || 1216, rightIm.naturalHeight || 1216);
+            const lw = Math.round((leftIm.naturalWidth || 832) * (h / (leftIm.naturalHeight || 1216)));
+            const rw = Math.round((rightIm.naturalWidth || 832) * (h / (rightIm.naturalHeight || 1216)));
+            const canvas = DOC.createElement('canvas');
+            canvas.width = lw + rw + gap;
+            canvas.height = h;
+            const g = canvas.getContext('2d');
+            g.fillStyle = '#141210';
+            g.fillRect(0, 0, canvas.width, canvas.height);
+            g.drawImage(leftIm, 0, 0, lw, h);
+            g.drawImage(rightIm, lw + gap, 0, rw, h);
+            const a = DOC.createElement('a');
+            a.href = canvas.toDataURL('image/png');
+            a.download = `漫画双页_${cur + 1}-${cur + 2}.png`;
+            DOC.body.appendChild(a); a.click(); a.remove();
+            toastr.success('双页拼图已开始下载', '智库 · 漫画', { timeOut: 1800 });
+        } catch (err) {
+            toastr.error(err?.message || '下载失败', '智库 · 漫画');
+        }
+    };
+    const renderPageCard = item => `<div class="pc-comic-page" style="max-height:80vh"><img src="${esc(item.pg.url)}" style="max-height:78vh">${renderComicBubblesHtml(item.pg, { esc, fontSize: fs, vertical: !!(item.pg.monochrome ?? co.monochrome), show: co.bubble !== 'off' && !hideText })}</div>`;
     const draw = () => {
         items = collect();
         if (cur >= items.length) cur = Math.max(0, items.length - 1);
+        if (spreadMode && cur % 2 === 1 && cur > 0) cur--;
         const now = items[cur];
+        const next = spreadMode ? items[cur + 1] : null;
+        const pageLabel = now && !showToc
+            ? (next ? ` · 第 ${cur + 1}–${cur + 2} / ${items.length} 页（双页）` : ` · 第 ${now.fid + 1} 楼 P${now.pidx + 1}（${cur + 1}/${items.length}）`)
+            : '';
         el.innerHTML = `
           <div class="pc-cbook-top">
-            <b>📖 漫画书${now && !showToc ? ` · 第 ${now.fid + 1} 楼 P${now.pidx + 1}（${cur + 1}/${items.length}）` : ''}</b>
-            <div style="display:flex;gap:6px">
+            <b>📖 漫画书${pageLabel}</b>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button type="button" data-cb="toc">${showToc ? '回正文' : '目录'}</button>
-              ${!showToc && now ? `<button type="button" data-cb="text">${hideText ? '显对白' : '藏对白'}</button><button type="button" data-cb="zoom">放大</button>` : ''}
+              ${!showToc && now ? `<button type="button" data-cb="spread">${spreadMode ? '单页' : '双页摊开'}</button><button type="button" data-cb="text">${hideText ? '显对白' : '藏对白'}</button><button type="button" data-cb="dl">${next ? '下载双页' : '下载'}</button><button type="button" data-cb="zoom">全屏看</button>` : ''}
               <button type="button" data-cb="close">关闭</button>
             </div>
           </div>
           <div class="pc-cbook-stage">
             ${showToc ? `<div class="pc-cbook-toc">${chat.map((m, fid) => {
                 if (!m || m.is_system || m.is_user) return '';
-                const cnt = m.extra?.zhikuComic?.pages?.filter(p => p.url).length || 0;
+                const allPg = m.extra?.zhikuComic?.pages || [];
+                const cnt = allPg.filter(p => p.url).length;
+                const todo = allPg.length - cnt;
                 const snippet = extractComicStory(m.mes || '').slice(0, 38);
                 return `<div class="pc-cbook-row">
                   <div style="min-width:0;flex:1"><b>第 ${fid + 1} 楼 · ${esc(m.name || '')}</b><div style="font-size:12px;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(snippet)}</div></div>
-                  ${cnt ? `<button type="button" data-cb="jump" data-fid="${fid}">翻看（${cnt} 页）</button>` : `<button type="button" data-cb="drawfloor" data-fid="${fid}">画成漫画</button>`}
+                  <div style="display:flex;gap:6px">
+                    ${cnt ? `<button type="button" data-cb="jump" data-fid="${fid}">翻看（${cnt} 页）</button>` : ''}
+                    ${todo > 0 ? `<button type="button" data-cb="resumefloor" data-fid="${fid}">续画（${todo}）</button>` : (!cnt ? `<button type="button" data-cb="drawfloor" data-fid="${fid}">画成漫画</button>` : '')}
+                  </div>
                 </div>`;
             }).join('') || '<div style="opacity:.7">当前聊天还没有角色回复</div>'}</div>`
-            : now ? `<div class="pc-comic-page" style="max-height:80vh"><img src="${esc(now.pg.url)}" style="max-height:78vh">${renderComicBubblesHtml(now.pg, { esc, fontSize: fs, vertical: !!(now.pg.monochrome ?? co.monochrome), show: co.bubble !== 'off' && !hideText })}</div>`
+            : now ? (spreadMode && next
+                ? `<div class="pc-cbook-spread" style="transform:scale(${zoomScale})">${renderPageCard(now)}${renderPageCard(next)}</div>`
+                : `<div class="pc-cbook-single" style="transform:scale(${zoomScale})">${renderPageCard(now)}</div>`)
             : '<div style="opacity:.7">还没有画好的漫画页，点右上角「目录」挑一楼来画吧。</div>'}
           </div>
-          ${!showToc && items.length > 1 ? `<div class="pc-cbook-foot"><button type="button" data-cb="prev" ${cur <= 0 ? 'disabled' : ''}>‹ 上一页</button><span>${cur + 1} / ${items.length}</span><button type="button" data-cb="next" ${cur >= items.length - 1 ? 'disabled' : ''}>下一页 ›</button></div>` : ''}`;
+          ${!showToc && now ? `<div class="pc-cbook-foot">
+            ${items.length > 1 ? `<button type="button" data-cb="prev" ${cur <= 0 ? 'disabled' : ''}>‹ 上一${spreadMode ? '摊' : '页'}</button><span>${next ? `${cur + 1}–${cur + 2}` : cur + 1} / ${items.length}</span><button type="button" data-cb="next" ${cur + step() >= items.length ? 'disabled' : ''}>下一${spreadMode ? '摊' : '页'} ›</button>` : ''}
+            <button type="button" data-cb="zout" ${zoomScale <= 0.5 ? 'disabled' : ''}>−</button>
+            <button type="button" data-cb="zreset">${Math.round(zoomScale * 100)}%</button>
+            <button type="button" data-cb="zin" ${zoomScale >= 2.5 ? 'disabled' : ''}>＋</button>
+          </div>` : ''}`;
     };
     el.addEventListener('click', ev => {
         const b = ev.target.closest('[data-cb]');
@@ -7105,19 +7347,24 @@ function openComicBook(startFloor = null) {
         if (act === 'close') { el.remove(); return; }
         if (act === 'toc') { showToc = !showToc; draw(); return; }
         if (act === 'text') { hideText = !hideText; draw(); return; }
-        if (act === 'prev' && cur > 0) { cur--; draw(); return; }
-        if (act === 'next' && cur < items.length - 1) { cur++; draw(); return; }
+        if (act === 'spread') { spreadMode = !spreadMode; zoomScale = 1; draw(); return; }
+        if (act === 'zin') { zoomScale = Math.min(2.5, Math.round((zoomScale + 0.25) * 100) / 100); draw(); return; }
+        if (act === 'zout') { zoomScale = Math.max(0.5, Math.round((zoomScale - 0.25) * 100) / 100); draw(); return; }
+        if (act === 'zreset') { zoomScale = 1; draw(); return; }
+        if (act === 'dl') { void downloadNow(); return; }
+        if (act === 'prev' && cur > 0) { cur = Math.max(0, cur - step()); zoomScale = 1; draw(); return; }
+        if (act === 'next' && cur + step() < items.length) { cur = Math.min(items.length - 1, cur + step()); zoomScale = 1; draw(); return; }
         if (act === 'zoom' && items[cur]) { openViewer(items[cur].pg.url, items.map(x => x.pg.url)); return; }
         if (act === 'jump') {
             const fid = Number(b.dataset.fid);
             const idx = items.findIndex(x => x.fid === fid);
             if (idx >= 0) cur = idx;
-            showToc = false; draw(); return;
+            showToc = false; zoomScale = 1; draw(); return;
         }
-        if (act === 'drawfloor') {
+        if (act === 'drawfloor' || act === 'resumefloor') {
             const fid = Number(b.dataset.fid);
             el.remove();
-            void adaptFloorToComic(fid);
+            void adaptFloorToComic(fid, { resumeOnly: act === 'resumefloor' });
         }
     });
     pcMount(el);
@@ -9348,12 +9595,32 @@ function viewSettings(d) {
       <label class="pc-field"><span>开始标记（前缀）</span><input data-optstr="imageStartTag" value="${esc(marker.start)}" placeholder="image###"></label>
       <label class="pc-field"><span>结束标记</span><input data-optstr="imageEndTag" value="${esc(marker.end)}" placeholder="###"></label>
       <div class="pc-hint">已内置「智库 · 生图标记不发送」正则：过滤发送给聊天模型的生图标记，不影响生图读取。修改标记时自动同步。</div>
-      <label class="pc-field"><span>标记生图额外负面词</span><input data-optstr="chatNegative" value="${esc(d.options.chatNegative || '')}"></label>`);
+      <label class="pc-field"><span>标记生图额外负面词</span><input data-optstr="chatNegative" value="${esc(d.options.chatNegative || '')}"></label>
+      <div class="pc-rw-box">
+        <div class="pc-row-between"><b>正文角色权重（NAI 4.5）</b><span class="pc-dim small" data-rw-val>${formatChatRoleScale(d.options.chatRoleWeight)} ×</span></div>
+        <div class="pc-rw-row">
+          <input type="range" min="0.5" max="2" step="0.05" value="${parseChatRoleScale(d.options.chatRoleWeight)}" data-rw-range aria-label="正文角色权重滑条">
+          <input type="number" class="pc-rw-num" min="0.5" max="2" step="0.05" value="${formatChatRoleScale(d.options.chatRoleWeight)}" data-rw-num aria-label="正文角色权重数值">
+          <button type="button" class="pc-pill dashed tiny" data-act="rwreset">重置 1.0</button>
+        </div>
+        <div class="pc-dim small" style="margin-top:4px">仅对 NAI 4.5（非酒馆通道）生效；自动缩放角色库外貌与固定衣服权重（跳过 1girl/1boy/solo 等人数词），支持 0.50～2.00 两位小数直输。</div>
+      </div>`);
 
     const entry = setFold('entry', '入口', ['魔棒', d.options.showStub ? '小票根' : '', d.options.showChip ? '输入框上方' : ''].filter(Boolean).join(' · '), `
       ${sw('showStub', '界面上显示小票根', '点一下切换画师串，长按打开画师库，可以上下拖动')}
       ${sw('showChip', '聊天输入框上方显示当前画师串')}
       <div class="pc-hint">魔棒菜单里一直有「画师库」。</div>`);
+
+    const thState = resolveThemeClasses(d.options, false);
+    const modeNames = { auto: '跟随酒馆', day: '始终浅色', night: '始终深色' };
+    const theme = setFold('theme', '外观配色', `${modeNames[thState.mode]} · ${ZHIKU_DAY_THEMES[thState.dayTheme].name} / ${ZHIKU_NIGHT_THEMES[thState.nightTheme].name}`, `
+      <div class="pc-label" style="margin-top:0">明暗模式</div>
+      <div class="pc-seg three">${[['auto', '跟随酒馆'], ['day', '始终浅色'], ['night', '始终深色']].map(([k, t]) => `<button type="button" class="${thState.mode === k ? 'on' : ''}" data-act="setnightmode" data-v="${k}">${t}</button>`).join('')}</div>
+      <div class="pc-label">浅色配色</div>
+      <div class="pc-theme-grid">${Object.values(ZHIKU_DAY_THEMES).map(t => `<button type="button" class="pc-theme-btn ${thState.dayTheme === t.id ? 'on' : ''}" data-act="setdaytheme" data-v="${t.id}"><span class="pc-theme-dot" style="background:${t.swatchBg};box-shadow:inset 0 0 0 4px ${t.swatchAccent}"></span><span>${esc(t.name)}</span></button>`).join('')}</div>
+      <div class="pc-label">深色配色</div>
+      <div class="pc-theme-grid">${Object.values(ZHIKU_NIGHT_THEMES).map(t => `<button type="button" class="pc-theme-btn ${thState.nightTheme === t.id ? 'on' : ''}" data-act="setnighttheme" data-v="${t.id}"><span class="pc-theme-dot" style="background:${t.paper};box-shadow:inset 0 0 0 4px ${t.gold}"></span><span>${esc(t.name)}</span></button>`).join('')}</div>
+      <div class="pc-hint">切换立即生效；选「跟随酒馆」时会自动检测当前酒馆主题明暗并实时同步。</div>`);
 
     const share = setFold('share', '共享', L.serverBase() ? `${esc(d.lobby.nickname || '没起昵称')} · 屏蔽 ${(d.blockedTags || []).length} 个标签` : '没填服务器', `
       <label class="pc-field"><span>服务器地址</span><input data-lobby="server" value="${esc(d.lobby.server)}" placeholder="https://你的域名"></label>
@@ -9381,10 +9648,10 @@ function viewSettings(d) {
       <style>.pc-about-card{text-align:center;padding:22px 10px 10px;border-radius:16px;background:radial-gradient(circle at 50% 0,rgba(201,138,62,.22),transparent 70%)}.pc-about-name{font-family:var(--pc-font-name);font-size:34px;font-weight:800;letter-spacing:.3em;padding-left:.3em;color:var(--pc-ink)}.pc-about-card .pc-subtitle{font-size:13px;margin-top:4px}.pc-about-ver{display:block;margin-top:12px;font:11px var(--pc-font-label);letter-spacing:.25em;color:var(--pc-ink-soft);text-transform:uppercase}.pc-about-card .pc-actions{justify-content:center;margin-top:14px}.pc-about-note{text-align:center;font-size:12px;color:var(--pc-ink-soft);margin-top:12px;line-height:1.7}</style>
       <div class="pc-about-card"><div class="pc-about-name">智库</div><div class="pc-subtitle">二改自从前佬的智绘姬 · 角色外观库版</div>
         <span class="pc-about-ver">v${esc(globalThis.__PC_VERSION || '')} · if love</span>
-        <div class="pc-actions wrap"><a class="pc-btn dark" href="https://github.com/x007006wjm/zhiku-charlib" target="_blank" rel="noopener">仓库 / 更新</a><a class="pc-btn" href="https://github.com/damoshen123/st-chatu8" target="_blank" rel="noopener">智绘姬原仓库</a></div></div>
+        <div class="pc-actions wrap"><button type="button" class="pc-btn dark" data-act="updatezhiku" ${ui.updating ? 'disabled' : ''}>${ui.updating ? '正在检查更新…' : '一键检查更新'}</button><a class="pc-btn" href="https://github.com/x007006wjm/zhiku-charlib" target="_blank" rel="noopener">GitHub 仓库</a><a class="pc-btn" href="https://github.com/damoshen123/st-chatu8" target="_blank" rel="noopener">智绘姬原仓库</a></div></div>
       <div class="pc-about-note">看图提取需要能识图的模型 · 原脚本 AFPL v9，署名保留</div>`);
 
-    return `<h2 class="pc-pagetitle">设置</h2><div class="pc-marker-primary" style="padding:16px;margin-bottom:16px;border-radius:14px;background:var(--SmartThemeBlurTintColor,rgba(128,128,128,.12))">${sw('markerAuto', '开启标记自动生图', '默认开启 · 回复出现完整生图标记时自动生成，提示词默认折叠')}${sw('markerCharExpand', '标记里展开 $角色名$', '把 $名字$ 换成该角色的固定外貌（外貌 tag + 固定衣服）')}${sw('charAutoBlocks', '从回复自动建档 / 记录外貌变化', '解析回复里的 &lt;人物&gt; / &lt;外貌变化&gt;，按楼层生效')}${sw('charBlockToast', '建档时提示', '每楼最多一条小提示')}${sw('markerResultExpand', '生成后自动展开图片', '默认开启 · 新生成的图片直接展开；历史图片仍然收起，点标题即可展开 / 收起')}${sw('markerStream', '流式预生成', '默认开启 · 回复还在流、标记一写完整就先发生图请求，正文写完时图片往往已经好了')}</div>${chat}${nai}${ai}${entry}${share}${ban}${data}${about}<div style="height:24px"></div>`;
+    return `<div class="pc-set-head"><h2 class="pc-pagetitle">设置</h2><button type="button" class="pc-pill dashed tiny" data-act="updatezhiku" ${ui.updating ? 'disabled' : ''}>${ui.updating ? '更新中…' : '↻ 更新智库 · v' + esc(globalThis.__PC_VERSION || '')}</button></div><div class="pc-marker-primary" style="padding:16px;margin-bottom:16px;border-radius:14px;background:var(--SmartThemeBlurTintColor,rgba(128,128,128,.12))">${sw('markerAuto', '开启标记自动生图', '默认开启 · 回复出现完整生图标记时自动生成，提示词默认折叠')}${sw('markerCharExpand', '标记里展开 $角色名$', '把 $名字$ 换成该角色的固定外貌（外貌 tag + 固定衣服）')}${sw('charAutoBlocks', '从回复自动建档 / 记录外貌变化', '解析回复里的 &lt;人物&gt; / &lt;外貌变化&gt;，按楼层生效')}${sw('charBlockToast', '建档时提示', '每楼最多一条小提示')}${sw('markerResultExpand', '生成后自动展开图片', '默认开启 · 新生成的图片直接展开；历史图片仍然收起，点标题即可展开 / 收起')}${sw('markerStream', '流式预生成', '默认开启 · 回复还在流、标记一写完整就先发生图请求，正文写完时图片往往已经好了')}</div>${chat}${nai}${ai}${theme}${entry}${share}${ban}${data}${about}<div style="height:24px"></div>`;
 }
 
 function viewChatLib() {
@@ -9508,6 +9775,41 @@ async function onClick(ev, outside = false) {
             }
             case 'refreshquota': void refreshQuota(true); break;
             case 'opencomicbook': openComicBook(); break;
+            case 'updatezhiku': {
+                if (ui.updating) break;
+                if (typeof pcManualUpdate !== 'function') {
+                    toastr.info('当前环境不支持插件内自动更新，请在酒馆「扩展 → 管理扩展」中更新。', '智库', { timeOut: 4000 });
+                    break;
+                }
+                ui.updating = true; render();
+                try {
+                    const res = await pcManualUpdate();
+                    const updated = typeof res === 'boolean' ? res : !!res?.updated;
+                    const ver = typeof res === 'object' && res?.version ? `（v${res.version}）` : '';
+                    if (updated) {
+                        toastr.success(`智库已更新${ver}，刷新页面后生效`, '智库', { timeOut: 5000 });
+                        if (await confirmBox(`智库已更新到最新版${ver}，现在刷新酒馆页面生效吗？`, { ok: '立即刷新', cancel: '稍后再刷' })) {
+                            P.location?.reload?.();
+                        }
+                    } else {
+                        toastr.info(`当前已是最新版本（v${globalThis.__PC_VERSION || ''}）`, '智库', { timeOut: 2500 });
+                    }
+                } catch (e) {
+                    toastr.error(e?.message || String(e), '检查更新失败', { timeOut: 6000 });
+                } finally {
+                    ui.updating = false; render();
+                }
+                break;
+            }
+            case 'rwreset': {
+                d.options.chatRoleWeight = 1;
+                commit({ immediate: true });
+                render();
+                break;
+            }
+            case 'setnightmode': { d.options.nightMode = el.dataset.v; commit({ immediate: true }); render(); break; }
+            case 'setdaytheme': { d.options.dayTheme = el.dataset.v; commit({ immediate: true }); render(); break; }
+            case 'setnighttheme': { d.options.nightTheme = el.dataset.v; commit({ immediate: true }); render(); break; }
             case 'comicopt': {
                 const co = d.options.comic ||= {};
                 co[el.dataset.k] = el.dataset.k === 'monochrome' ? el.dataset.v === '1' : el.dataset.v;
@@ -10231,6 +10533,26 @@ async function onChangeEv(ev) {
     if (el.dataset.bindCheck) { setPath(ui, el.dataset.bindCheck, el.checked); if (ui.view === 'batch') render(); return; }
     if (el.dataset.bind === 'batch.text') { render(); return; }
     if (el.dataset.opt) { d.options[el.dataset.opt] = el.checked; commit(); return; }
+    if (el.dataset.rwRange !== undefined || el.dataset.rwNum !== undefined) {
+        const box = el.closest('.pc-rw-box');
+        if (el.dataset.rwRange !== undefined) {
+            const v = parseChatRoleScale(el.value);
+            d.options.chatRoleWeight = v;
+            const num = box?.querySelector('[data-rw-num]'); if (num) num.value = formatChatRoleScale(v);
+            const lbl = box?.querySelector('[data-rw-val]'); if (lbl) lbl.textContent = formatChatRoleScale(v) + ' ×';
+            commit({ silent: true });
+        } else {
+            const raw = el.value.trim();
+            if (raw !== '' && !isNaN(Number(raw))) {
+                const v = parseChatRoleScale(raw);
+                d.options.chatRoleWeight = v;
+                const rng = box?.querySelector('[data-rw-range]'); if (rng) rng.value = String(v);
+                const lbl = box?.querySelector('[data-rw-val]'); if (lbl) lbl.textContent = formatChatRoleScale(v) + ' ×';
+                commit({ silent: true });
+            }
+        }
+        return;
+    }
     if (el.dataset.optstr) { d.options[el.dataset.optstr] = el.value.trim(); if (['imageStartTag','imageEndTag'].includes(el.dataset.optstr)) __mod_marker.syncRegex(); commit({ silent: true }); return; }
     if (el.dataset.api) {
         const p = T.apiProfiles().find(x => x.id === T.activeApiId());
@@ -11045,7 +11367,8 @@ function injectCss() {
 #pc-root.pc-overlay.open { display: block !important; }
 #toast-container { z-index: 2147483600 !important; }
 `;
-    style.textContent += "\n.pc-comic-wrap{margin:12px 0;padding:10px;border-radius:12px;background:var(--SmartThemeBlurTintColor,rgba(128,128,128,.12));text-shadow:none!important}\n.pc-comic-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:13px}\n.pc-comic-head b{font-weight:600}\n.pc-comic-btns{display:flex;gap:6px;flex-wrap:wrap}\n.pc-comic-btns button{padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.35);background:rgba(128,128,128,.12);color:inherit;font-size:12px;cursor:pointer}\n.pc-comic-btns button.danger{color:#d9897e;border-color:rgba(217,137,126,.45)}\n.pc-comic-pages{display:flex;flex-direction:column;gap:12px;align-items:center}\n.pc-comic-page{position:relative;width:fit-content;max-width:100%;border-radius:8px;overflow:hidden;line-height:0;background:#111;box-shadow:0 4px 16px rgba(0,0,0,.22)}\n.pc-comic-page img{display:block;max-width:100%;max-height:640px;width:auto;height:auto;object-fit:contain;cursor:pointer}\n.pc-comic-bar{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;padding:6px;background:rgba(0,0,0,.62);line-height:1.4}\n.pc-comic-bar button{padding:3px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:12px;cursor:pointer}\n.pc-comic-fold{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;border:0;background:rgba(128,128,128,.16);color:inherit;font-size:13px;cursor:pointer}\n.pc-comic-err{padding:8px 12px;border-radius:8px;border:1px solid rgba(220,90,80,.55);background:rgba(220,90,80,.12);font-size:12.5px;line-height:1.6}\n.pc-cb2{position:absolute;z-index:2;pointer-events:none;box-sizing:border-box;padding:5px 8px;color:#1d1612!important;text-shadow:none!important;word-break:break-word}\n.pc-cb2.speech{background:rgba(255,255,255,.92);border:1.5px solid #222;border-radius:14px;transform:translate(-50%,0);box-shadow:0 2px 6px rgba(0,0,0,.18)}\n.pc-cb2.thought{background:rgba(255,255,255,.88);border:1.5px dashed #444;border-radius:18px;transform:translate(-50%,0)}\n.pc-cb2.narr{background:rgba(250,245,234,.92);border:1px solid #333;border-radius:3px}\n.pc-cb2.sfx{background:transparent;border:0;color:#fff!important;font-weight:800!important;text-shadow:-1px -1px 0 #111,1px -1px 0 #111,-1px 1px 0 #111,1px 1px 0 #111!important;transform:translate(-50%,-50%)}\n.pc-cbook{position:fixed;inset:0;z-index:41000;background:rgba(12,12,16,.95);color:#f4efe4;display:flex;flex-direction:column;text-shadow:none!important}\n.pc-cbook-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.12);font-size:13.5px}\n.pc-cbook-top button{padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;font-size:12.5px;cursor:pointer}\n.pc-cbook-stage{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px}\n.pc-cbook-foot{display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 14px;border-top:1px solid rgba(255,255,255,.12)}\n.pc-cbook-foot button{padding:6px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:13px;cursor:pointer}\n.pc-cbook-toc{max-width:560px;width:100%;max-height:76vh;overflow:auto;display:flex;flex-direction:column;gap:8px}\n.pc-cbook-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.08)}\n.pc-comic-work textarea{min-height:220px}\n.pc-comic-work .pc-seg{grid-template-columns:repeat(3,minmax(0,1fr))}\n";
+    style.textContent += "\n.pc-comic-wrap{margin:12px 0;padding:10px;border-radius:12px;background:var(--SmartThemeBlurTintColor,rgba(128,128,128,.12));text-shadow:none!important}\n.pc-comic-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:13px}\n.pc-comic-head b{font-weight:600}\n.pc-comic-btns{display:flex;gap:6px;flex-wrap:wrap}\n.pc-comic-btns button{padding:3px 10px;border-radius:999px;border:1px solid rgba(128,128,128,.35);background:rgba(128,128,128,.12);color:inherit;font-size:12px;cursor:pointer}\n.pc-comic-btns button.danger{color:#d9897e;border-color:rgba(217,137,126,.45)}\n.pc-comic-pages{display:flex;flex-direction:column;gap:12px;align-items:center}\n.pc-comic-page{position:relative;width:fit-content;max-width:100%;border-radius:8px;overflow:hidden;line-height:0;background:#111;box-shadow:0 4px 16px rgba(0,0,0,.22)}\n.pc-comic-page img{display:block;max-width:100%;max-height:640px;width:auto;height:auto;object-fit:contain;cursor:pointer}\n.pc-comic-bar{display:flex;justify-content:center;gap:6px;flex-wrap:wrap;padding:6px;background:rgba(0,0,0,.62);line-height:1.4}\n.pc-comic-bar button{padding:3px 10px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:12px;cursor:pointer}\n.pc-comic-fold{display:inline-flex;align-items:center;gap:6px;padding:6px 14px;border-radius:8px;border:0;background:rgba(128,128,128,.16);color:inherit;font-size:13px;cursor:pointer}\n.pc-comic-err{padding:8px 12px;border-radius:8px;border:1px solid rgba(220,90,80,.55);background:rgba(220,90,80,.12);font-size:12.5px;line-height:1.6}\n.pc-cb2{position:absolute;z-index:2;pointer-events:none;box-sizing:border-box;padding:5px 8px;color:#1d1612!important;text-shadow:none!important;word-break:break-word}\n.pc-cb2.speech{background:rgba(255,255,255,.92);border:1.5px solid #222;border-radius:14px;transform:translate(-50%,0);box-shadow:0 2px 6px rgba(0,0,0,.18)}\n.pc-cb2.thought{background:rgba(255,255,255,.88);border:1.5px dashed #444;border-radius:18px;transform:translate(-50%,0)}\n.pc-cb2.narr{background:rgba(250,245,234,.92);border:1px solid #333;border-radius:3px}\n.pc-cb2.sfx{background:transparent;border:0;color:#fff!important;font-weight:800!important;text-shadow:-1px -1px 0 #111,1px -1px 0 #111,-1px 1px 0 #111,1px 1px 0 #111!important;transform:translate(-50%,-50%)}\n.pc-cbook{position:fixed;inset:0;z-index:41000;background:rgba(12,12,16,.95);color:#f4efe4;display:flex;flex-direction:column;text-shadow:none!important}\n.pc-cbook-top{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,.12);font-size:13.5px}\n.pc-cbook-top button{padding:5px 12px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;font-size:12.5px;cursor:pointer}\n.pc-cbook-stage{flex:1;overflow:auto;display:flex;align-items:center;justify-content:center;padding:12px}\n.pc-cbook-spread{display:flex;align-items:center;justify-content:center;gap:6px;transform-origin:center center;transition:transform .16s ease}\n.pc-cbook-spread .pc-comic-page img{max-height:76vh;max-width:46vw}\n.pc-cbook-single{display:flex;align-items:center;justify-content:center;transform-origin:center center;transition:transform .16s ease}\n.pc-cbook-foot{display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 14px;border-top:1px solid rgba(255,255,255,.12);flex-wrap:wrap}\n.pc-cbook-foot button{padding:6px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.12);color:#fff;font-size:13px;cursor:pointer}\n.pc-cbook-foot button:disabled{opacity:.4;cursor:default}\n.pc-cbook-toc{max-width:560px;width:100%;max-height:76vh;overflow:auto;display:flex;flex-direction:column;gap:8px}\n.pc-cbook-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.08)}\n.pc-comic-work textarea{min-height:220px}\n.pc-comic-work .pc-seg{grid-template-columns:repeat(3,minmax(0,1fr))}\n";
+    style.textContent += "\n/* ── NAI 4.5 角色权重控件 ── */\n.pc-rw-box{margin-top:10px;padding:10px 12px;border-radius:12px;border:1px solid var(--pc-dash);background:var(--pc-paper-2)}\n.pc-rw-row{display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap}\n.pc-rw-row input[type=\"range\"]{flex:1;min-width:140px;accent-color:var(--pc-gold);cursor:pointer}\n.pc-rw-num{width:72px!important;padding:4px 8px!important;text-align:center;font-family:var(--pc-font-label);font-size:13px!important;border-radius:8px;border:1px solid var(--pc-dash);background:var(--pc-paper);color:var(--pc-ink)}\n.pc-set-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}\n.pc-set-head .pc-pagetitle{margin:0}\n\n/* ── 外观主题色块选项 ── */\n.pc-theme-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:8px;margin-top:6px}\n.pc-theme-btn{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:12px;border:1.5px solid var(--pc-dash);background:var(--pc-paper);color:var(--pc-ink);font-size:13px;cursor:pointer;text-align:left;transition:border-color .15s,background-color .15s}\n.pc-theme-btn.on{border-color:var(--pc-gold);background:var(--pc-paper-2);font-weight:600}\n.pc-theme-dot{width:16px;height:16px;flex:none;border-radius:50%;border:1px solid rgba(128,128,128,.45)}\n\n/* ── Claude 暖纸白日主题（复刻上游 0.9.59 day.css） ── */\nhtml.pc-day-claude:not(.pc-night) :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  color-scheme:light;\n  --pc-mist:#f1efe8!important;\n  --pc-paper:#faf9f5!important;\n  --pc-paper-2:#ebe8df!important;\n  --pc-paper-user:#e6e2d8!important;\n  --pc-ink:#332f2a!important;\n  --pc-ink-soft:#635d54!important;\n  --pc-gold:#a84c32!important;\n  --pc-wax:#a84c32!important;\n  --pc-dash:#d4cfc3!important;\n  --pc-danger:#982f25!important;\n  accent-color:#a84c32;\n}\nhtml.pc-day-claude:not(.pc-night) #pc-root{background-color:#f1efe8!important;background-image:radial-gradient(rgba(51,47,42,.08) 1px,transparent 1px)!important}\nhtml.pc-day-claude:not(.pc-night) #pc-root :is(.pc-btn.dark,.pc-switch input:checked+span,.pc-pill.on,.pc-seg button.on,.pc-use.on),\nhtml.pc-day-claude:not(.pc-night) :is(.pc-modal-backdrop,.pc-sheet-backdrop) .pc-btn.dark{\n  background:#a84c32!important;color:#faf9f5!important;border-color:transparent!important;\n}\nhtml.pc-day-claude:not(.pc-night) #pc-root .pc-nav-ind{background:#a84c32!important}\nhtml.pc-day-claude:not(.pc-night) #pc-root .pc-nav .pc-pill.on{background:transparent!important;color:#faf9f5!important;border-color:#a84c32!important}\n\n/* ── 夜间主题：Claude 深色 / Nature 暗绿 / 曜石极简 ── */\nhtml.pc-night :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  color-scheme:dark;\n  --pc-shadow:0 4px 12px rgba(0,0,0,.42);\n}\nhtml.pc-night.pc-nt-claude :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  --pc-mist:#141413!important;--pc-paper:#1a1918!important;--pc-paper-2:#262624!important;--pc-paper-user:#1f1e1d!important;\n  --pc-ink:#faf9f5!important;--pc-ink-soft:#b0aea5!important;--pc-gold:#d97757!important;--pc-wax:#d97757!important;\n  --pc-dash:#3d3d3a!important;--pc-danger:#efa099!important;--pc-strong-bg:#d97757;--pc-strong-fg:#141413;\n}\nhtml.pc-night.pc-nt-nature :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  --pc-mist:#191f1e!important;--pc-paper:#232b29!important;--pc-paper-2:#323e39!important;--pc-paper-user:#2c3632!important;\n  --pc-ink:#edf1e8!important;--pc-ink-soft:#becbbd!important;--pc-gold:#b1d2b2!important;--pc-wax:#b1d2b2!important;\n  --pc-dash:rgba(237,241,232,.22)!important;--pc-danger:#efa099!important;--pc-strong-bg:#b1d2b2;--pc-strong-fg:#17291c;\n}\nhtml.pc-night.pc-nt-mono :is(#pc-root,.pc-sheet-backdrop,.pc-modal-backdrop,.pc-image-dialog.pc-c-panel,#pc-stub,#pc-chip){\n  --pc-mist:#141518!important;--pc-paper:#1d1f24!important;--pc-paper-2:#282b32!important;--pc-paper-user:#23262c!important;\n  --pc-ink:#f0f1f4!important;--pc-ink-soft:#a6acb8!important;--pc-gold:#d4a359!important;--pc-wax:#d4a359!important;\n  --pc-dash:rgba(240,241,244,.22)!important;--pc-danger:#f09a93!important;--pc-strong-bg:#f0f1f4;--pc-strong-fg:#141518;\n}\nhtml.pc-night #pc-root{background-color:var(--pc-mist)!important;background-image:radial-gradient(rgba(255,255,255,.04) 1px,transparent 1px)!important}\nhtml.pc-night #pc-root :is(.pc-card,.pc-fold,.pc-sheet,.pc-modal,.pc-ticket,.pc-who,.pc-outbox,.pc-odres){background:var(--pc-paper)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root :is(.pc-input,.pc-textarea,select.pc-input,.pc-quote,.pc-mini-select){background:var(--pc-paper-2)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root :is(.pc-btn,.pc-pill,.pc-round,.pc-icon-btn,.pc-seg button,.pc-sp-shots button,.pc-gal-add){background:var(--pc-paper-2)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root :is(.pc-btn.dark,.pc-pill.on,.pc-seg button.on,.pc-sp-shots button.on,.pc-use.on,.pc-switch input:checked+span),\nhtml.pc-night :is(.pc-modal-backdrop,.pc-sheet-backdrop) .pc-btn.dark{\n  background:var(--pc-strong-bg,var(--pc-gold))!important;color:var(--pc-strong-fg,#141413)!important;border-color:transparent!important;\n}\nhtml.pc-night #pc-root .pc-nav-ind{background:var(--pc-strong-bg,var(--pc-gold))!important}\nhtml.pc-night #pc-root .pc-nav .pc-pill.on{background:transparent!important;color:var(--pc-strong-fg,#141413)!important;border-color:var(--pc-strong-bg,var(--pc-gold))!important}\nhtml.pc-night #pc-root .pc-switch input:not(:checked)+span{background:#3d3d3a!important}\nhtml.pc-night #pc-root .pc-switch input:checked+span::after{background:var(--pc-strong-fg,#141413)!important}\nhtml.pc-night #pc-stub,html.pc-night #pc-chip{background:var(--pc-paper)!important;color:var(--pc-ink)!important;border-color:var(--pc-dash)!important}\nhtml.pc-night #pc-root .pc-pagetitle{color:var(--pc-ink)!important;text-shadow:none!important}\nhtml.pc-night #pc-root .pc-dim,html.pc-night #pc-root .pc-hint,html.pc-night #pc-root small{color:var(--pc-ink-soft)!important}\n";
     DOC.head.appendChild(style);
     cleanups.push(() => style.remove());
 }
@@ -11247,6 +11570,49 @@ async function start() {
     eventSource.on(event_types.CHAT_CHANGED, onChat);
     cleanups.push(() => eventSource.removeListener?.(event_types.CHAT_CHANGED, onChat));
     E.applyBindingOnChatChange();
+    {
+        const detectHostDark = () => {
+            try {
+                const st = P.getComputedStyle?.(DOC.body);
+                const raw = st?.getPropertyValue?.('--SmartThemeBodyColor')?.trim();
+                const cvs = DOC.createElement?.('canvas');
+                const g = cvs?.getContext?.('2d');
+                if (g && (raw || st?.color)) {
+                    g.fillStyle = raw || st.color;
+                    g.fillRect(0, 0, 1, 1);
+                    const [r, gr, b] = g.getImageData(0, 0, 1, 1).data;
+                    return 0.2126 * r + 0.7152 * gr + 0.0722 * b > 140;
+                }
+            } catch {}
+            return !!P.matchMedia?.('(prefers-color-scheme: dark)')?.matches;
+        };
+        const htmlEl = DOC.documentElement;
+        const applyTheme = () => {
+            if (!htmlEl?.classList) return;
+            const st = resolveThemeClasses(getData().options, detectHostDark());
+            htmlEl.classList.toggle('pc-night', st.dark);
+            htmlEl.classList.toggle('pc-day-claude', !st.dark && st.dayTheme === 'claude');
+            for (const k of Object.keys(ZHIKU_NIGHT_THEMES)) htmlEl.classList.toggle('pc-nt-' + k, k === st.nightTheme);
+        };
+        applyTheme();
+        cleanups.push(onChange(applyTheme));
+        let hostObs = null;
+        if (typeof P.MutationObserver === 'function') {
+            hostObs = new P.MutationObserver(() => {
+                if ((getData().options.nightMode || 'auto') === 'auto') applyTheme();
+            });
+            for (const node of [htmlEl, DOC.body]) {
+                if (node) try { hostObs.observe(node, { attributes: true, attributeFilter: ['class', 'style'] }); } catch {}
+            }
+        }
+        cleanups.push(() => {
+            hostObs?.disconnect?.();
+            if (htmlEl?.classList) {
+                htmlEl.classList.remove('pc-night', 'pc-day-claude');
+                for (const k of Object.keys(ZHIKU_NIGHT_THEMES)) htmlEl.classList.remove('pc-nt-' + k);
+            }
+        });
+    }
 
     cleanups.push(() => {
         for (const id of ['pc-root', 'pc-stub', 'pc-chip']) DOC.getElementById(id)?.remove();
@@ -11294,7 +11660,7 @@ return {
 };
 })();
 return {
-    start: () => __mod_script_entry.start(),
+    start: update => { pcManualUpdate = typeof update === 'function' ? update : null; return __mod_script_entry.start(); },
     async stop() {
         try { await __mod_script_entry.stop(); }
         finally { for (const id of timers) window.clearTimeout(id); timers.clear(); stopped = true; }
